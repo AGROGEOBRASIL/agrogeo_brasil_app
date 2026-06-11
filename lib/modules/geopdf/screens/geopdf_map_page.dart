@@ -28,6 +28,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart';
 
+import '../models/area_measurement_record.dart';
 import '../models/geopdf_map.dart';
 import '../services/area_calculator.dart';
 import '../services/coordinate_service.dart';
@@ -35,6 +36,7 @@ import '../services/geopdf_geo_parser.dart';
 import '../services/geopdf_renderer.dart';
 import '../services/geopdf_store.dart';
 import '../services/location_service.dart';
+import '../services/measurement_store.dart';
 import '../widgets/crosshair.dart';
 import '../widgets/measure_toolbar.dart';
 
@@ -48,7 +50,10 @@ class GeoPdfMapPage extends StatefulWidget {
 
 class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   static const Color _green = Color(0xFF388E3C);
+  // Cor das medições salvas no mapa (distinta do verde da medição em curso).
+  static const Color _savedColor = Color(0xFF1565C0);
   static final NumberFormat _nf = NumberFormat('#,##0.00', 'pt_BR');
+  static final NumberFormat _nfHa = NumberFormat('#,##0.0000', 'pt_BR');
 
   static const Map<String, String> _dirWords = {
     'N': 'ao norte',
@@ -112,6 +117,8 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   UtmCoordinate? _crosshairUtm;
   // Medição corrente (área/perímetro/vértices), recalculada a cada vértice.
   AreaMeasurement _measurement = AreaMeasurement.empty;
+  // Medições salvas deste mapa (desenhadas no mapa quando visíveis).
+  List<AreaMeasurementRecord> _saved = [];
 
   @override
   void initState() {
@@ -171,6 +178,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
           'affine=${_affine != null} '
           'rendered=${_rendered?.width}x${_rendered?.height}');
 
+      _loadSaved();
       _startGps();
     } catch (e) {
       if (!mounted) return;
@@ -384,6 +392,223 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     debugPrint('🟢 v2 medição apagada');
   }
 
+  // --- Salvar / gerenciar medições -----------------------------------------
+
+  Future<void> _loadSaved() async {
+    final recs = await MeasurementStore.loadAll(widget.map.id);
+    if (!mounted) return;
+    setState(() => _saved = recs);
+    debugPrint('🟢 v2 medições carregadas — ${recs.length}');
+  }
+
+  Future<void> _saveMeasurement() async {
+    if (_vertices.length < 3) return;
+    final defaultName =
+        'Medição ${DateFormat('dd/MM HH:mm').format(DateTime.now())}';
+    final name = await _promptName('Salvar medição', defaultName);
+    if (name == null) return; // cancelado
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final rec = AreaMeasurementRecord(
+      id: now.toString(),
+      name: name.trim().isEmpty ? defaultName : name.trim(),
+      createdAtMillis: now,
+      verticesLatLon:
+          _vertices.map((p) => <double>[p.latitude, p.longitude]).toList(),
+      areaSqMeters: _measurement.areaSqMeters,
+      perimeterMeters: _measurement.perimeterMeters,
+    );
+
+    final recs = await MeasurementStore.add(widget.map.id, rec);
+    if (!mounted) return;
+    setState(() {
+      _saved = recs;
+      // Limpa a medição em andamento; permanece no modo medição.
+      _vertices.clear();
+      _recomputeMeasurement();
+    });
+    debugPrint('🟢 v2 medição salva "${rec.name}" '
+        '${rec.hectares.toStringAsFixed(4)} ha — total ${recs.length}');
+    _snack('Medição "${rec.name}" salva.');
+  }
+
+  /// Dialog com um campo de texto. Retorna o texto, ou null se cancelado.
+  Future<String?> _promptName(String title, String initial) {
+    final ctrl = TextEditingController(text: initial);
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          textCapitalization: TextCapitalization.sentences,
+          decoration: const InputDecoration(
+            labelText: 'Nome da medição',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: _green),
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('Salvar'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _toggleSavedVisible(AreaMeasurementRecord rec) async {
+    final updated = rec.copyWith(visible: !rec.visible);
+    final recs = await MeasurementStore.update(widget.map.id, updated);
+    if (!mounted) return;
+    setState(() => _saved = recs);
+  }
+
+  Future<void> _renameSaved(AreaMeasurementRecord rec) async {
+    final name = await _promptName('Renomear medição', rec.name);
+    if (name == null || name.trim().isEmpty) return;
+    final recs =
+        await MeasurementStore.update(widget.map.id, rec.copyWith(name: name.trim()));
+    if (!mounted) return;
+    setState(() => _saved = recs);
+  }
+
+  Future<void> _deleteSaved(AreaMeasurementRecord rec) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Excluir medição?'),
+        content: Text('"${rec.name}" será removida permanentemente.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.red[700]),
+            child: const Text('Excluir'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final recs = await MeasurementStore.remove(widget.map.id, rec.id);
+    if (!mounted) return;
+    setState(() => _saved = recs);
+    debugPrint('🟢 v2 medição excluída "${rec.name}" — total ${recs.length}');
+  }
+
+  void _openMeasurementsSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.white,
+      showDragHandle: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) {
+        // O sheet reflete _saved (atualizado por setState da page) sempre que
+        // reconstruído; usamos StatefulBuilder p/ refrescar após cada ação.
+        return StatefulBuilder(
+          builder: (ctx, setSheet) {
+            Future<void> refresh(Future<void> Function() action) async {
+              await action();
+              setSheet(() {});
+            }
+
+            return SafeArea(
+              top: false,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.6,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                      child: Text('Medições salvas (${_saved.length})',
+                          style: const TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                              color: _green)),
+                    ),
+                    if (_saved.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(20, 12, 20, 24),
+                        child: Text(
+                            'Nenhuma medição salva neste mapa.\nMeça uma área '
+                            'e toque em "Salvar medição".',
+                            style: TextStyle(color: Colors.black54)),
+                      )
+                    else
+                      Flexible(
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          padding: const EdgeInsets.only(bottom: 8),
+                          itemCount: _saved.length,
+                          separatorBuilder: (_, __) =>
+                              const Divider(height: 1),
+                          itemBuilder: (_, i) =>
+                              _savedTile(_saved[i], refresh),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _savedTile(
+      AreaMeasurementRecord rec, Future<void> Function(Future<void> Function()) refresh) {
+    return ListTile(
+      leading: Icon(Icons.square_foot,
+          color: rec.visible ? _savedColor : Colors.black26),
+      title: Text(rec.name,
+          maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(
+        '${_nfHa.format(rec.hectares)} ha  ·  '
+        '${DateFormat('dd/MM/yyyy HH:mm').format(rec.createdAt)}',
+        style: const TextStyle(fontSize: 12),
+      ),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            icon: Icon(rec.visible ? Icons.visibility : Icons.visibility_off),
+            color: rec.visible ? _green : Colors.black38,
+            tooltip: rec.visible ? 'Ocultar no mapa' : 'Mostrar no mapa',
+            onPressed: () => refresh(() => _toggleSavedVisible(rec)),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'Mais',
+            onSelected: (v) {
+              if (v == 'rename') refresh(() => _renameSaved(rec));
+              if (v == 'delete') refresh(() => _deleteSaved(rec));
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'rename', child: Text('Renomear')),
+              PopupMenuItem(value: 'delete', child: Text('Excluir')),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   // --- fora do mapa: distância e direção -----------------------------------
 
   /// Abreviação cardinal de onde o usuário está em relação ao mapa (ex.: 'SO').
@@ -451,6 +676,16 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
         backgroundColor: Colors.white,
         actions: [
           if (!_loading && _error == null) ...[
+            if (_saved.isNotEmpty)
+              IconButton(
+                icon: Badge(
+                  label: Text('${_saved.length}'),
+                  backgroundColor: _savedColor,
+                  child: const Icon(Icons.layers, color: _green),
+                ),
+                tooltip: 'Medições salvas',
+                onPressed: _openMeasurementsSheet,
+              ),
             IconButton(
               icon: Icon(Icons.straighten,
                   color: _measureMode ? Colors.white : _green),
@@ -602,6 +837,8 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
                 ),
               ],
             ),
+            // Medições salvas visíveis (sempre desenhadas, azul + label).
+            ..._buildSavedLayers(),
             // Medição: polígono preenchido (3+), linhas e vértices.
             if (_measureMode) ..._buildMeasureLayers(),
             MarkerLayer(markers: _buildMarkers()),
@@ -610,21 +847,99 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
         // Mira fixa no centro (overlay de tela, NÃO se move com o mapa).
         if (_measureMode) const Center(child: Crosshair()),
         // Painel inferior: medição (no modo) ou coordenada GPS (fora dele).
+        // SafeArea(top:false) afasta o painel da barra de navegação do sistema.
         Positioned(
           left: 8,
           right: 8,
-          bottom: 8,
-          child: _measureMode
-              ? MeasureToolbar(
-                  measurement: _measurement,
-                  crosshairUtm: _crosshairUtm,
-                  onAddPoint: _addPoint,
-                  onUndo: _undoPoint,
-                  onClear: _clearMeasurement,
-                )
-              : _buildGpsPanel(),
+          bottom: 0,
+          child: SafeArea(
+            top: false,
+            minimum: const EdgeInsets.only(bottom: 8),
+            child: _measureMode
+                ? MeasureToolbar(
+                    measurement: _measurement,
+                    crosshairUtm: _crosshairUtm,
+                    onAddPoint: _addPoint,
+                    onUndo: _undoPoint,
+                    onClear: _clearMeasurement,
+                    onSave: _saveMeasurement,
+                  )
+                : _buildGpsPanel(),
+          ),
         ),
       ],
+    );
+  }
+
+  /// Camadas das medições salvas (visíveis): polígono azul semitransparente,
+  /// contorno e um label discreto (nome · área) no centroide.
+  List<Widget> _buildSavedLayers() {
+    if (_saved.isEmpty || _affine == null || _rendered == null) {
+      return const [];
+    }
+    final polygons = <Polygon>[];
+    final labels = <Marker>[];
+
+    for (final rec in _saved) {
+      if (!rec.visible) continue;
+      final pts = <LatLng>[];
+      for (final v in rec.verticesLatLon) {
+        final p = _latLonToMapCoord(v[0], v[1]);
+        if (p != null) pts.add(p);
+      }
+      if (pts.length < 3) continue;
+
+      polygons.add(Polygon(
+        points: pts,
+        color: _savedColor.withOpacity(0.18),
+        borderColor: _savedColor,
+        borderStrokeWidth: 2,
+      ));
+
+      // Centroide simples (média dos vértices) para ancorar o label.
+      double sx = 0, sy = 0;
+      for (final p in pts) {
+        sx += p.longitude;
+        sy += p.latitude;
+      }
+      final center = LatLng(sy / pts.length, sx / pts.length);
+      labels.add(Marker(
+        point: center,
+        width: 130,
+        height: 34,
+        child: _savedLabel(rec),
+      ));
+    }
+
+    if (polygons.isEmpty) return const [];
+    return [
+      PolygonLayer(polygons: polygons),
+      MarkerLayer(markers: labels),
+    ];
+  }
+
+  Widget _savedLabel(AreaMeasurementRecord rec) {
+    return Container(
+      alignment: Alignment.center,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+      decoration: BoxDecoration(
+        color: _savedColor.withOpacity(0.88),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(rec.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold)),
+          Text('${_nfHa.format(rec.hectares)} ha',
+              style: const TextStyle(color: Colors.white, fontSize: 10)),
+        ],
+      ),
     );
   }
 

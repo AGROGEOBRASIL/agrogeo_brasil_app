@@ -7,10 +7,12 @@
 //
 // Rodar:  flutter test test/geopdf_area_test.dart
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:agrogeo_brasil_app_main/modules/geopdf/models/area_measurement_record.dart';
 import 'package:agrogeo_brasil_app_main/modules/geopdf/models/geo_registration.dart';
 import 'package:agrogeo_brasil_app_main/modules/geopdf/services/area_calculator.dart';
 import 'package:agrogeo_brasil_app_main/modules/geopdf/services/coordinate_service.dart';
@@ -110,6 +112,52 @@ void main() {
       print('Polígono modelo: ${m.hectares.toStringAsFixed(4)} ha '
           '(${m.areaSqMeters.toStringAsFixed(2)} m²), '
           'perím ${m.perimeterMeters.toStringAsFixed(2)} m');
+    });
+  });
+
+  group('Serialização da medição salva (JSON round-trip)', () {
+    test('toJson -> jsonEncode -> jsonDecode -> fromJson preserva tudo', () {
+      // Vértices em lat/lon (fonte da verdade) + área/perímetro calculados.
+      final ring = <List<double>>[
+        [-9.100000, -55.200000],
+        [-9.100000, -55.199000],
+        [-9.099000, -55.199000],
+        [-9.099000, -55.200000],
+      ];
+      final m = AreaCalculator.fromLatLon(ring);
+
+      final rec = AreaMeasurementRecord(
+        id: '1700000000000',
+        name: 'Talhão 3',
+        createdAtMillis: 1700000000000,
+        verticesLatLon: ring,
+        areaSqMeters: m.areaSqMeters,
+        perimeterMeters: m.perimeterMeters,
+        visible: false,
+      );
+
+      // Persistência real usa jsonEncode/Decode de uma lista de records.
+      final raw = jsonEncode([rec.toJson()]);
+      final decoded = (jsonDecode(raw) as List)
+          .map((e) => AreaMeasurementRecord.fromJson(e as Map<String, dynamic>))
+          .toList();
+      final back = decoded.single;
+
+      expect(back.id, rec.id);
+      expect(back.name, rec.name);
+      expect(back.createdAtMillis, rec.createdAtMillis);
+      expect(back.visible, isFalse);
+      expect(back.areaSqMeters, closeTo(rec.areaSqMeters, 1e-9));
+      expect(back.perimeterMeters, closeTo(rec.perimeterMeters, 1e-9));
+      expect(back.verticesLatLon.length, ring.length);
+      for (int i = 0; i < ring.length; i++) {
+        expect(back.verticesLatLon[i][0], closeTo(ring[i][0], 1e-12));
+        expect(back.verticesLatLon[i][1], closeTo(ring[i][1], 1e-12));
+      }
+
+      // Área recalculada dos vértices lidos = área gravada (fonte da verdade).
+      final recomputed = AreaCalculator.fromLatLon(back.verticesLatLon);
+      expect(recomputed.areaSqMeters, closeTo(back.areaSqMeters, 1e-6));
     });
   });
 
