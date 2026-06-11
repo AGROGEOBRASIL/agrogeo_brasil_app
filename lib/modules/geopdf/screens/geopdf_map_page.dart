@@ -77,8 +77,20 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   LatLng _pixelToMapCoord(double px, double py) =>
       LatLng(py * _scale, px * _scale);
 
-  // Zoom (definido quando o mapa fica pronto: fit = mapa inteiro).
+  // Zoom de enquadramento (mapa inteiro), medido quando o mapa fica pronto.
+  // É o zoom-out MÁXIMO permitido (minZoom da câmera). Fica null até calibrar.
   double? _fitZoom;
+
+  // Piso permissivo de zoom usado SÓ durante o fit. Em CrsSimple a escala é
+  // 256·2^zoom, então enquadrar um raster grande exige zoom NEGATIVO (~-5). O
+  // CameraFit.bounds, porém, tem minZoom padrão = 0 e clampa o fit em 0 (mapa
+  // fica 256× ampliado, sem zoom-out). Damos à câmera/fit um piso bem abaixo
+  // disso para o fit calcular o zoom real; depois travamos minZoom = _fitZoom.
+  static const double _permissiveMinZoom = -20.0;
+
+  // Quanto de zoom-IN além do enquadramento (octaves). +6 = até 64× o fit,
+  // suficiente para escala de campo num raster de 3000px.
+  static const double _zoomInRange = 6.0;
 
   // GPS
   StreamSubscription<Position>? _posSub;
@@ -221,19 +233,26 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   }
 
   /// Enquadra o mapa inteiro na tela. Quando [setMinZoom], grava o zoom
-  /// resultante como zoom mínimo (mapa inteiro = zoom-out máximo).
+  /// resultante como zoom mínimo (mapa inteiro = zoom-out máximo) e reconstrói
+  /// o MapOptions (via setState) com minZoom/maxZoom calibrados.
   ///
   /// Forçamos o fit explicitamente porque o `initialCameraFit` do flutter_map
-  /// 8.1.1 não aplica de forma confiável com CrsSimple (a câmera cai nos
-  /// defaults: zoom 13, centro ~50.5/30.51).
+  /// 8.1.1 não aplica de forma confiável com CrsSimple. Passamos
+  /// `minZoom: _permissiveMinZoom` ao CameraFit para que o fit NÃO seja clampado
+  /// em 0 (o padrão dele) e calcule o zoom negativo real do enquadramento.
   void _applyFit({bool setMinZoom = false}) {
     if (_bounds == null) return;
     _mapController.fitCamera(
-      CameraFit.bounds(bounds: _bounds!, padding: const EdgeInsets.all(16)),
+      CameraFit.bounds(
+        bounds: _bounds!,
+        padding: const EdgeInsets.all(16),
+        minZoom: _permissiveMinZoom,
+      ),
     );
     final z = _mapController.camera.zoom;
     debugPrint('🟢 v2 _applyFit — fitZoom=$z '
-        'camCenter=${_mapController.camera.center} setMinZoom=$setMinZoom');
+        'camCenter=${_mapController.camera.center} '
+        'minZoom=$z maxZoom=${z + _zoomInRange} setMinZoom=$setMinZoom');
     if (setMinZoom && mounted) {
       setState(() => _fitZoom = z);
     }
@@ -388,13 +407,31 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
             initialCameraFit: CameraFit.bounds(
               bounds: _bounds!,
               padding: const EdgeInsets.all(16),
+              // Sem este piso, o CameraFit clampa o fit em 0 e o mapa abre
+              // 256× ampliado (ver _applyFit / _permissiveMinZoom).
+              minZoom: _permissiveMinZoom,
             ),
             // Trava o CENTRO da câmera dentro da imagem. Usamos containCenter
             // (não contain) porque, quando o mapa cabe inteiro na tela, contain
             // retorna null e deixa a câmera escapar; containCenter nunca falha.
             cameraConstraint: CameraConstraint.containCenter(bounds: _bounds!),
-            minZoom: _fitZoom,
-            maxZoom: _fitZoom != null ? _fitZoom! + 4.0 : 8.0,
+            // Antes de calibrar (_fitZoom null) usamos o piso permissivo para a
+            // câmera não clampar o fit em 0. Depois do _applyFit, minZoom vira o
+            // zoom de enquadramento (zoom-out trava no mapa inteiro) e maxZoom
+            // libera zoom-IN até _fitZoom + _zoomInRange.
+            minZoom: _fitZoom ?? _permissiveMinZoom,
+            maxZoom: _fitZoom != null ? _fitZoom! + _zoomInRange : 8.0,
+            // Gestos: arrastar, pinça, duplo-toque e scroll do mouse. (O padrão
+            // já é InteractiveFlag.all; deixamos explícito p/ não regredir.)
+            interactionOptions: const InteractionOptions(
+              flags: InteractiveFlag.drag |
+                  InteractiveFlag.flingAnimation |
+                  InteractiveFlag.pinchMove |
+                  InteractiveFlag.pinchZoom |
+                  InteractiveFlag.doubleTapZoom |
+                  InteractiveFlag.doubleTapDragZoom |
+                  InteractiveFlag.scrollWheelZoom,
+            ),
             backgroundColor: const Color(0xFFE0E0E0),
             onMapReady: () {
               final z = _mapController.camera.zoom;
@@ -409,6 +446,10 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
               });
             },
             onPositionChanged: (camera, hasGesture) {
+              debugPrint('🟢 v2 onPositionChanged — zoom=${camera.zoom} '
+                  'minZoom=${_fitZoom ?? _permissiveMinZoom} '
+                  'maxZoom=${_fitZoom != null ? _fitZoom! + _zoomInRange : 8.0} '
+                  'hasGesture=$hasGesture');
               if (hasGesture && _follow) {
                 setState(() => _follow = false);
               }
