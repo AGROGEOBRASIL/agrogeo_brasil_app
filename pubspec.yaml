@@ -49,6 +49,10 @@ dependencies:
 
   # Módulo GeoPDF — conversão de coordenadas (afim + UTM SIRGAS 2000)
   proj4dart: ^2.1.0
+  # Módulo GeoPDF — renderização do PDF e mapa com overlay de raster
+  pdfx: ^2.6.0
+  flutter_map: ^8.0.0
+  latlong2: ^0.9.1
 
 dev_dependencies:
   flutter_test:

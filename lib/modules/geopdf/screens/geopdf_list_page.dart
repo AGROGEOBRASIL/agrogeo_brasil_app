@@ -9,7 +9,9 @@ import 'package:intl/intl.dart';
 
 import '../models/geopdf_map.dart';
 import '../services/geopdf_importer.dart';
+import '../services/geopdf_renderer.dart';
 import '../services/geopdf_store.dart';
+import 'geopdf_map_page.dart';
 
 class GeoPdfListPage extends StatefulWidget {
   const GeoPdfListPage({super.key});
@@ -86,10 +88,18 @@ class _GeoPdfListPageState extends State<GeoPdfListPage> {
       ),
     );
     if (ok == true) {
+      await GeoPdfRenderer.clearCacheFor(map);
       await GeoPdfStore.remove(map);
       await _reload();
       if (mounted) _snack('Mapa excluído', color: Colors.grey[800]!);
     }
+  }
+
+  void _openMap(GeoPdfMap map) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => GeoPdfMapPage(map: map)),
+    );
   }
 
   void _showDetails(GeoPdfMap map) {
@@ -115,20 +125,21 @@ class _GeoPdfListPageState extends State<GeoPdfListPage> {
               _detailRow('Lon', '${map.minLon!.toStringAsFixed(6)} '
                   '.. ${map.maxLon!.toStringAsFixed(6)}'),
             ],
-            const SizedBox(height: 12),
-            Text(
-              'O visualizador de mapa será habilitado em breve.',
-              style: TextStyle(
-                  fontSize: 12,
-                  color: Colors.grey[600],
-                  fontStyle: FontStyle.italic),
-            ),
           ],
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
             child: const Text('Fechar'),
+          ),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.map, size: 18),
+            label: const Text('Abrir mapa'),
+            style: ElevatedButton.styleFrom(backgroundColor: _green),
+            onPressed: () {
+              Navigator.pop(ctx);
+              _openMap(map);
+            },
           ),
         ],
       ),
@@ -246,12 +257,38 @@ class _GeoPdfListPageState extends State<GeoPdfListPage> {
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontSize: 12),
         ),
-        trailing: IconButton(
-          icon: Icon(Icons.delete_outline, color: Colors.red[400]),
-          tooltip: 'Excluir',
-          onPressed: () => _confirmDelete(map),
+        trailing: PopupMenuButton<String>(
+          icon: const Icon(Icons.more_vert),
+          onSelected: (value) {
+            switch (value) {
+              case 'detalhes':
+                _showDetails(map);
+                break;
+              case 'excluir':
+                _confirmDelete(map);
+                break;
+            }
+          },
+          itemBuilder: (_) => const [
+            PopupMenuItem(
+              value: 'detalhes',
+              child: ListTile(
+                leading: Icon(Icons.info_outline),
+                title: Text('Detalhes'),
+                contentPadding: EdgeInsets.zero,
+              ),
+            ),
+            PopupMenuItem(
+              value: 'excluir',
+              child: ListTile(
+                leading: Icon(Icons.delete_outline, color: Colors.red),
+                title: Text('Excluir'),
+                contentPadding: EdgeInsets.zero,
+              ),
+            ),
+          ],
         ),
-        onTap: () => _showDetails(map),
+        onTap: () => _openMap(map),
       ),
     );
   }
