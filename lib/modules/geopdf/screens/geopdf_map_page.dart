@@ -7,10 +7,14 @@
 // Coordenadas do mapa (CrsSimple): LatLng(lat = y, lng = x) em PIXELS da
 // imagem renderizada; origem (0,0) no canto inferior-esquerdo. O GPS é plotado
 // convertendo lat/lon -> (u,v) normalizado (afim) -> pixel (u*width, v*height).
-// O painel UTM usa o pipeline de ponto (lat/lon -> proj4dart), independente do
-// mapa — útil para conferência de vértices mesmo fora da área do PDF.
+//
+// Câmera travada nos bounds da imagem (CameraConstraint.contain) e zoom mínimo
+// = mapa inteiro na tela: pan/zoom nunca saem do raster. Quando o GPS está fora
+// do extent do mapa, NÃO auto-centraliza nem plota a bolinha no vazio — mostra
+// um indicador de direção na borda e um chip "fora do mapa" com distância.
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
@@ -37,6 +41,17 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   static const Color _green = Color(0xFF388E3C);
   static final NumberFormat _nf = NumberFormat('#,##0.00', 'pt_BR');
 
+  static const Map<String, String> _dirWords = {
+    'N': 'ao norte',
+    'S': 'ao sul',
+    'L': 'a leste',
+    'O': 'a oeste',
+    'NL': 'a nordeste',
+    'NO': 'a noroeste',
+    'SL': 'a sudeste',
+    'SO': 'a sudoeste',
+  };
+
   final MapController _mapController = MapController();
 
   RenderedPage? _rendered;
@@ -45,13 +60,16 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   bool _loading = true;
   String? _error;
 
+  // Zoom (definido quando o mapa fica pronto: fit = mapa inteiro).
+  double? _fitZoom;
+
   // GPS
   StreamSubscription<Position>? _posSub;
   GpsStatus? _gpsStatus;
   Position? _position;
   UtmCoordinate? _utm;
   List<double>? _uv; // (u,v) normalizado da posição atual
-  bool _follow = true; // centraliza no GPS até o usuário arrastar o mapa
+  bool _follow = true; // centraliza no GPS (só quando dentro do mapa)
 
   @override
   void initState() {
@@ -73,15 +91,15 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     try {
       final rendered = await GeoPdfRenderer.renderFirstPage(widget.map);
 
-      // Georreferenciamento (afim) — só se o PDF tiver.
       GeoAffine? affine;
       if (widget.map.isGeoreferenced) {
         try {
-          final bytes = await (await GeoPdfStore.fileFor(widget.map)).readAsBytes();
+          final bytes =
+              await (await GeoPdfStore.fileFor(widget.map)).readAsBytes();
           final reg = GeoPdfGeoParser.parseBytes(bytes);
           affine = GeoAffine.fromRegistration(reg);
         } catch (_) {
-          affine = null; // sem afim: mostra mapa e UTM, mas sem marcador.
+          affine = null;
         }
       }
 
@@ -113,10 +131,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     if (status != GpsStatus.ready) return;
 
     _posSub?.cancel();
-    _posSub = LocationService.positionStream().listen(
-      _onPosition,
-      onError: (_) {},
-    );
+    _posSub = LocationService.positionStream().listen(_onPosition, onError: (_) {});
   }
 
   void _onPosition(Position pos) {
@@ -130,13 +145,8 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       _uv = uv;
     });
 
-    if (_follow) _centerOnGps();
-  }
-
-  /// Ponto do marcador no espaço do mapa (pixels), ou null se indisponível.
-  LatLng? _markerPoint() {
-    if (_uv == null || _rendered == null) return null;
-    return LatLng(_uv![1] * _rendered!.height, _uv![0] * _rendered!.width);
+    // Só auto-centraliza se a posição estiver DENTRO do mapa.
+    if (_follow && _insideMap) _centerOnGps();
   }
 
   /// Posição dentro da área do mapa (com pequena margem)?
@@ -147,16 +157,22 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   }
 
   void _centerOnGps() {
-    final pt = _markerPoint();
-    if (pt == null) return;
-    final zoom = _mapController.camera.zoom;
-    _mapController.move(pt, zoom);
+    if (_uv == null || _rendered == null) return;
+    final pt = LatLng(_uv![1] * _rendered!.height, _uv![0] * _rendered!.width);
+    _mapController.move(pt, _mapController.camera.zoom);
   }
 
   void _onCenterButton() {
-    setState(() => _follow = true);
-    if (_markerPoint() != null) {
+    if (_uv == null) {
+      _snack('Ainda sem posição GPS.');
+      return;
+    }
+    if (_insideMap) {
+      setState(() => _follow = true);
       _centerOnGps();
+    } else {
+      final s = _offMapSentence();
+      _snack('Você está fora deste mapa${s != null ? ' ($s)' : ''}.');
     }
   }
 
@@ -167,6 +183,68 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       CameraFit.bounds(bounds: _bounds!, padding: const EdgeInsets.all(16)),
     );
   }
+
+  void _snack(String msg) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), backgroundColor: Colors.black87),
+    );
+  }
+
+  // --- fora do mapa: distância e direção -----------------------------------
+
+  /// Abreviação cardinal de onde o usuário está em relação ao mapa (ex.: 'SO').
+  String? _offMapCardinal() {
+    final m = widget.map;
+    if (_position == null || !m.hasExtent) return null;
+    final lat = _position!.latitude, lon = _position!.longitude;
+    var c = '';
+    if (lat < m.minLat!) {
+      c += 'S';
+    } else if (lat > m.maxLat!) {
+      c += 'N';
+    }
+    if (lon < m.minLon!) {
+      c += 'O';
+    } else if (lon > m.maxLon!) {
+      c += 'L';
+    }
+    return c.isEmpty ? null : c;
+  }
+
+  /// Distância (m) do usuário ao ponto mais próximo do extent do mapa.
+  double? _offMapDistanceMeters() {
+    final m = widget.map;
+    if (_position == null || !m.hasExtent) return null;
+    final lat = _position!.latitude, lon = _position!.longitude;
+    final nLat = lat.clamp(m.minLat!, m.maxLat!);
+    final nLon = lon.clamp(m.minLon!, m.maxLon!);
+    return Geolocator.distanceBetween(lat, lon, nLat, nLon);
+  }
+
+  String _formatDistance(double m) {
+    if (m >= 10000) return '${(m / 1000).toStringAsFixed(0)} km';
+    if (m >= 1000) return '${(m / 1000).toStringAsFixed(1)} km';
+    return '${m.toStringAsFixed(0)} m';
+  }
+
+  /// Chip curto, ex.: "~63 km · S".
+  String? _offMapChipLabel() {
+    final d = _offMapDistanceMeters();
+    if (d == null) return null;
+    final c = _offMapCardinal();
+    return '~${_formatDistance(d)}${c != null ? ' · $c' : ''}';
+  }
+
+  /// Frase, ex.: "~63 km ao sul".
+  String? _offMapSentence() {
+    final d = _offMapDistanceMeters();
+    if (d == null) return null;
+    final c = _offMapCardinal();
+    final dir = c != null ? _dirWords[c] : null;
+    return '~${_formatDistance(d)}${dir != null ? ' $dir' : ''}';
+  }
+
+  // --- build ---------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
@@ -193,7 +271,9 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
               onPressed: _onCenterButton,
               tooltip: 'Centralizar no GPS',
               child: Icon(
-                _follow ? Icons.my_location : Icons.location_searching,
+                _follow && _insideMap
+                    ? Icons.my_location
+                    : Icons.location_searching,
                 color: Colors.white,
               ),
             )
@@ -226,8 +306,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
               Icon(Icons.error_outline, size: 64, color: Colors.red[700]),
               const SizedBox(height: 16),
               const Text('Não foi possível abrir o mapa',
-                  style:
-                      TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
               Text(_error!,
                   textAlign: TextAlign.center,
@@ -245,8 +324,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       );
     }
 
-    final markerPt = _insideMap ? _markerPoint() : null;
-
     return Stack(
       children: [
         FlutterMap(
@@ -257,9 +334,17 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
               bounds: _bounds!,
               padding: const EdgeInsets.all(16),
             ),
-            minZoom: -5,
-            maxZoom: 8,
+            // Trava a câmera dentro da imagem: pan/zoom nunca saem do mapa.
+            cameraConstraint: CameraConstraint.contain(bounds: _bounds!),
+            minZoom: _fitZoom,
+            maxZoom: _fitZoom != null ? _fitZoom! + 4.0 : 8.0,
             backgroundColor: const Color(0xFFE0E0E0),
+            onMapReady: () {
+              // Zoom de enquadramento vira o zoom mínimo (mapa inteiro na tela).
+              if (_fitZoom == null && mounted) {
+                setState(() => _fitZoom = _mapController.camera.zoom);
+              }
+            },
             onPositionChanged: (camera, hasGesture) {
               if (hasGesture && _follow) {
                 setState(() => _follow = false);
@@ -275,22 +360,35 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
                 ),
               ],
             ),
-            if (markerPt != null)
-              MarkerLayer(
-                markers: [
-                  Marker(
-                    point: markerPt,
-                    width: 26,
-                    height: 26,
-                    child: _gpsMarker(),
-                  ),
-                ],
-              ),
+            MarkerLayer(markers: _buildMarkers()),
           ],
         ),
         Positioned(left: 8, right: 8, bottom: 8, child: _buildGpsPanel()),
       ],
     );
+  }
+
+  List<Marker> _buildMarkers() {
+    if (_uv == null || _rendered == null) return [];
+    final w = _rendered!.width.toDouble();
+    final h = _rendered!.height.toDouble();
+
+    if (_insideMap) {
+      final pt = LatLng(_uv![1] * h, _uv![0] * w);
+      return [
+        Marker(point: pt, width: 26, height: 26, child: _gpsMarker()),
+      ];
+    }
+
+    // Fora do mapa: indicador na borda apontando a direção da posição.
+    final cu = _uv![0].clamp(0.0, 1.0);
+    final cv = _uv![1].clamp(0.0, 1.0);
+    final pt = LatLng(cv * h, cu * w);
+    // Ângulo a partir do "norte" (v para cima), no sentido horário.
+    final angle = math.atan2(_uv![0] - 0.5, _uv![1] - 0.5);
+    return [
+      Marker(point: pt, width: 40, height: 40, child: _edgeIndicator(angle)),
+    ];
   }
 
   Widget _gpsMarker() {
@@ -309,6 +407,26 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     );
   }
 
+  Widget _edgeIndicator(double angle) {
+    return Container(
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: Colors.orange[700],
+        border: Border.all(color: Colors.white, width: 2),
+        boxShadow: [
+          BoxShadow(
+              color: Colors.black.withOpacity(0.4),
+              blurRadius: 4,
+              offset: const Offset(0, 2)),
+        ],
+      ),
+      child: Transform.rotate(
+        angle: angle,
+        child: const Icon(Icons.navigation, color: Colors.white, size: 22),
+      ),
+    );
+  }
+
   Widget _buildGpsPanel() {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -321,7 +439,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   }
 
   Widget _buildPanelContent() {
-    // Estados sem posição.
     if (_gpsStatus == GpsStatus.serviceDisabled) {
       return _panelMessage(
         Icons.location_off,
@@ -353,23 +470,23 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       );
     }
     if (_position == null || _utm == null) {
-      return _panelMessage(
-        Icons.gps_not_fixed,
-        'Obtendo posição GPS...',
-        null,
-      );
+      return _panelMessage(Icons.gps_not_fixed, 'Obtendo posição GPS...', null);
     }
 
-    // Com posição: coordenada UTM SIRGAS 2000.
     final utm = _utm!;
     final pos = _position!;
+    final outside = !_insideMap;
+    final chip = outside ? _offMapChipLabel() : null;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           children: [
-            const Icon(Icons.gps_fixed, color: Colors.lightGreenAccent, size: 18),
+            Icon(outside ? Icons.location_searching : Icons.gps_fixed,
+                color: outside ? Colors.orangeAccent : Colors.lightGreenAccent,
+                size: 18),
             const SizedBox(width: 6),
             Text('UTM SIRGAS 2000 — zona ${utm.zoneLabel}',
                 style: const TextStyle(
@@ -377,9 +494,17 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
                     fontSize: 12,
                     fontWeight: FontWeight.w600)),
             const Spacer(),
-            if (!_insideMap)
-              const Text('fora do mapa',
-                  style: TextStyle(color: Colors.orangeAccent, fontSize: 11)),
+            if (chip != null)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.orange[800],
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text('fora do mapa · $chip',
+                    style: const TextStyle(color: Colors.white, fontSize: 11)),
+              ),
           ],
         ),
         const SizedBox(height: 4),
