@@ -29,11 +29,14 @@ import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../models/geopdf_map.dart';
+import '../services/area_calculator.dart';
 import '../services/coordinate_service.dart';
 import '../services/geopdf_geo_parser.dart';
 import '../services/geopdf_renderer.dart';
 import '../services/geopdf_store.dart';
 import '../services/location_service.dart';
+import '../widgets/crosshair.dart';
+import '../widgets/measure_toolbar.dart';
 
 class GeoPdfMapPage extends StatefulWidget {
   final GeoPdfMap map;
@@ -99,6 +102,16 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   UtmCoordinate? _utm;
   List<double>? _uv; // (u,v) normalizado da posição atual
   bool _follow = true; // centraliza no GPS (só quando dentro do mapa)
+
+  // --- Medição de área (estilo Avenza) ------------------------------------
+  // Modo de medição: mira fixa no centro + barra de ferramentas. Toggle.
+  bool _measureMode = false;
+  // Vértices do polígono em lat/lon (FONTE DA VERDADE). LatLng(lat, lon).
+  final List<LatLng> _vertices = [];
+  // Coordenada sob a mira (centro da câmera), recalculada no onPositionChanged.
+  UtmCoordinate? _crosshairUtm;
+  // Medição corrente (área/perímetro/vértices), recalculada a cada vértice.
+  AreaMeasurement _measurement = AreaMeasurement.empty;
 
   @override
   void initState() {
@@ -264,6 +277,113 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     );
   }
 
+  // --- Conversão mapa <-> geográfico (afim) --------------------------------
+
+  /// Coordenada do mapa (CrsSimple) -> [lon, lat] graus, via afim INVERSA.
+  /// mapCoord -> pixel (÷ _scale) -> uv -> lon/lat (GeoAffine.toLonLat).
+  /// Retorna null se não houver afim/raster.
+  List<double>? _mapCoordToLonLat(LatLng mapCoord) {
+    if (_affine == null || _rendered == null) return null;
+    final px = mapCoord.longitude / _scale;
+    final py = mapCoord.latitude / _scale;
+    final u = px / _rendered!.width;
+    final v = py / _rendered!.height;
+    return _affine!.toLonLat(u, v); // [lon, lat]
+  }
+
+  /// lat/lon graus -> coordenada do mapa (CrsSimple), MESMO pipeline do GPS:
+  /// lon/lat -> uv (GeoAffine.toUV) -> pixel -> _pixelToMapCoord.
+  LatLng? _latLonToMapCoord(double lat, double lon) {
+    if (_affine == null || _rendered == null) return null;
+    final uv = _affine!.toUV(lon, lat);
+    return _pixelToMapCoord(uv[0] * _rendered!.width, uv[1] * _rendered!.height);
+  }
+
+  // --- Medição de área -----------------------------------------------------
+
+  /// Recalcula a coordenada UTM sob a mira a partir do centro da câmera.
+  /// Atualiza `_crosshairUtm` (não chama setState — o chamador decide).
+  void _updateCrosshairUtm() {
+    final lonLat = _mapCoordToLonLat(_mapController.camera.center);
+    if (lonLat == null) {
+      _crosshairUtm = null;
+      return;
+    }
+    _crosshairUtm = CoordinateService.toUtmSirgas2000(lonLat[1], lonLat[0]);
+  }
+
+  /// Recalcula área/perímetro a partir dos vértices (lat/lon -> UTM).
+  void _recomputeMeasurement() {
+    _measurement = AreaCalculator.fromLatLon(
+      _vertices.map((p) => <double>[p.latitude, p.longitude]).toList(),
+    );
+  }
+
+  void _toggleMeasureMode() {
+    setState(() {
+      _measureMode = !_measureMode;
+      if (_measureMode) {
+        _follow = false; // libera navegação livre
+        _updateCrosshairUtm();
+      }
+    });
+    debugPrint('🟢 v2 medição ${_measureMode ? 'LIGADA' : 'desligada'} '
+        '— vértices=${_vertices.length}');
+  }
+
+  void _addPoint() {
+    final lonLat = _mapCoordToLonLat(_mapController.camera.center);
+    if (lonLat == null) {
+      _snack('Mapa sem georreferenciamento para medir.');
+      return;
+    }
+    setState(() {
+      _vertices.add(LatLng(lonLat[1], lonLat[0]));
+      _recomputeMeasurement();
+    });
+    debugPrint('🟢 v2 +ponto #${_vertices.length} '
+        'lat=${lonLat[1].toStringAsFixed(6)} lon=${lonLat[0].toStringAsFixed(6)} '
+        '-> ${_measurement.hectares.toStringAsFixed(4)} ha');
+  }
+
+  void _undoPoint() {
+    if (_vertices.isEmpty) return;
+    setState(() {
+      _vertices.removeLast();
+      _recomputeMeasurement();
+    });
+    debugPrint('🟢 v2 desfazer -> ${_vertices.length} vértices');
+  }
+
+  Future<void> _clearMeasurement() async {
+    if (_vertices.isEmpty) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Apagar medição?'),
+        content: Text(
+            'Isso remove os ${_vertices.length} vértices da medição atual.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.red[700]),
+            child: const Text('Apagar'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    setState(() {
+      _vertices.clear();
+      _recomputeMeasurement();
+    });
+    debugPrint('🟢 v2 medição apagada');
+  }
+
   // --- fora do mapa: distância e direção -----------------------------------
 
   /// Abreviação cardinal de onde o usuário está em relação ao mapa (ex.: 'SO').
@@ -330,16 +450,28 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
         iconTheme: const IconThemeData(color: _green),
         backgroundColor: Colors.white,
         actions: [
-          if (!_loading && _error == null)
+          if (!_loading && _error == null) ...[
+            IconButton(
+              icon: Icon(Icons.straighten,
+                  color: _measureMode ? Colors.white : _green),
+              style: _measureMode
+                  ? IconButton.styleFrom(backgroundColor: _green)
+                  : null,
+              tooltip: _measureMode ? 'Sair da medição' : 'Medir área',
+              onPressed: _toggleMeasureMode,
+            ),
             IconButton(
               icon: const Icon(Icons.fit_screen, color: _green),
               tooltip: 'Enquadrar mapa',
               onPressed: _fitToMap,
             ),
+          ],
         ],
       ),
       body: _buildBody(),
-      floatingActionButton: (!_loading && _error == null)
+      // No modo medição o FAB do GPS some (auto-follow desligado e a barra
+      // inferior ocupa a área); fora dele, a tela continua como hoje.
+      floatingActionButton: (!_loading && _error == null && !_measureMode)
           ? FloatingActionButton(
               backgroundColor: _green,
               onPressed: _onCenterButton,
@@ -453,6 +585,12 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
               if (hasGesture && _follow) {
                 setState(() => _follow = false);
               }
+              // Modo medição: a coordenada sob a mira (centro da câmera)
+              // acompanha o mapa em tempo real.
+              if (_measureMode) {
+                _updateCrosshairUtm();
+                setState(() {});
+              }
             },
           ),
           children: [
@@ -464,11 +602,85 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
                 ),
               ],
             ),
+            // Medição: polígono preenchido (3+), linhas e vértices.
+            if (_measureMode) ..._buildMeasureLayers(),
             MarkerLayer(markers: _buildMarkers()),
           ],
         ),
-        Positioned(left: 8, right: 8, bottom: 8, child: _buildGpsPanel()),
+        // Mira fixa no centro (overlay de tela, NÃO se move com o mapa).
+        if (_measureMode) const Center(child: Crosshair()),
+        // Painel inferior: medição (no modo) ou coordenada GPS (fora dele).
+        Positioned(
+          left: 8,
+          right: 8,
+          bottom: 8,
+          child: _measureMode
+              ? MeasureToolbar(
+                  measurement: _measurement,
+                  crosshairUtm: _crosshairUtm,
+                  onAddPoint: _addPoint,
+                  onUndo: _undoPoint,
+                  onClear: _clearMeasurement,
+                )
+              : _buildGpsPanel(),
+        ),
       ],
+    );
+  }
+
+  /// Camadas do polígono de medição. Os vértices (lat/lon) são convertidos
+  /// para coordenada de mapa na hora de desenhar (_latLonToMapCoord).
+  List<Widget> _buildMeasureLayers() {
+    final pts = <LatLng>[];
+    for (final v in _vertices) {
+      final p = _latLonToMapCoord(v.latitude, v.longitude);
+      if (p != null) pts.add(p);
+    }
+    if (pts.isEmpty) return const [];
+
+    return [
+      if (pts.length >= 3)
+        PolygonLayer(
+          polygons: [
+            Polygon(
+              points: pts,
+              color: _green.withOpacity(0.22),
+              borderColor: _green,
+              borderStrokeWidth: 2,
+            ),
+          ],
+        ),
+      if (pts.length >= 2)
+        PolylineLayer(
+          polylines: [
+            Polyline(
+              points: pts.length >= 3 ? [...pts, pts.first] : pts,
+              color: _green,
+              strokeWidth: 2.5,
+            ),
+          ],
+        ),
+      MarkerLayer(
+        markers: [
+          for (final p in pts)
+            Marker(
+              point: p,
+              width: 14,
+              height: 14,
+              child: _vertexMarker(),
+            ),
+        ],
+      ),
+    ];
+  }
+
+  Widget _vertexMarker() {
+    return Container(
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: Colors.white,
+        border: Border.all(color: _green, width: 3),
+      ),
     );
   }
 
