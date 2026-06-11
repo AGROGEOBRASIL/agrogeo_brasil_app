@@ -191,11 +191,27 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   }
 
   void _fitToMap() {
-    if (_bounds == null) return;
     setState(() => _follow = false);
+    _applyFit();
+  }
+
+  /// Enquadra o mapa inteiro na tela. Quando [setMinZoom], grava o zoom
+  /// resultante como zoom mínimo (mapa inteiro = zoom-out máximo).
+  ///
+  /// Forçamos o fit explicitamente porque o `initialCameraFit` do flutter_map
+  /// 8.1.1 não aplica de forma confiável com CrsSimple (a câmera cai nos
+  /// defaults: zoom 13, centro ~50.5/30.51).
+  void _applyFit({bool setMinZoom = false}) {
+    if (_bounds == null) return;
     _mapController.fitCamera(
       CameraFit.bounds(bounds: _bounds!, padding: const EdgeInsets.all(16)),
     );
+    final z = _mapController.camera.zoom;
+    debugPrint('🟢 v2 _applyFit — fitZoom=$z '
+        'camCenter=${_mapController.camera.center} setMinZoom=$setMinZoom');
+    if (setMinZoom && mounted) {
+      setState(() => _fitZoom = z);
+    }
   }
 
   void _snack(String msg) {
@@ -356,13 +372,16 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
             maxZoom: _fitZoom != null ? _fitZoom! + 4.0 : 8.0,
             backgroundColor: const Color(0xFFE0E0E0),
             onMapReady: () {
-              // Zoom de enquadramento vira o zoom mínimo (mapa inteiro na tela).
-              if (_fitZoom == null && mounted) {
-                setState(() => _fitZoom = _mapController.camera.zoom);
-              }
-              debugPrint('🟢 v2 onMapReady — fitZoom=$_fitZoom '
-                  'camZoom=${_mapController.camera.zoom} '
-                  'camCenter=${_mapController.camera.center}');
+              final z = _mapController.camera.zoom;
+              final c = _mapController.camera.center;
+              debugPrint('🟢 v2 onMapReady (pré-fit) — camZoom=$z camCenter=$c');
+              // initialCameraFit não aplicou de forma confiável (CrsSimple no
+              // flutter_map 8.1.1): a câmera vem nos defaults. Forçamos o fit
+              // depois do primeiro frame (tamanho já conhecido) e só então
+              // gravamos o zoom de enquadramento como minZoom.
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) _applyFit(setMinZoom: true);
+              });
             },
             onPositionChanged: (camera, hasGesture) {
               if (hasGesture && _follow) {
