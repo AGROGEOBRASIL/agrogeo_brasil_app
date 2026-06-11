@@ -53,6 +53,8 @@ dependencies:
   pdfx: ^2.6.0
   flutter_map: ^8.0.0
   latlong2: ^0.9.1
+  # Módulo GeoPDF — GPS em tempo real
+  geolocator: ^13.0.0
 
 dev_dependencies:
   flutter_test:

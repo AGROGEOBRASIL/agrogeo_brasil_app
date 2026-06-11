@@ -45,5 +45,7 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>O AGROGEO BRASIL usa sua localização para mostrar sua posição em tempo real sobre os mapas de campo (GeoPDF).</string>
 </dict>
 </plist>

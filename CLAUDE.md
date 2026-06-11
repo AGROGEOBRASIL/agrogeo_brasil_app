@@ -103,9 +103,21 @@ QGIS 3.36.1, projeto UTM 21S SIRGAS2000):
 - UTM 21S SIRGAS2000 = **EPSG:31981** (`+proj=utm +zone=21 +south +ellps=GRS80
   +towgs84=0,0,0,0,0,0,0 +units=m +no_defs`). Zona detectada por `floor((lon+180)/6)+1`.
 
-**Etapas (commit ao fim de cada uma; avisar o usuário p/ testar antes da próxima):**
-1. Parser ISO32000 + `coordinate_service`, validados contra `modelo_geopdf.pdf`, com
-   script/teste que imprime os cantos do mapa em UTM para conferir com o QGIS.
-2. Import de PDF + lista de mapas importados.
-3. Tela do mapa (`flutter_map` + raster).
-4. GPS + marcador + display de coordenada UTM.
+**Dependências do módulo:** `proj4dart`, `pdfx` (nativo), `flutter_map`, `latlong2`,
+`geolocator`. iOS: `NSLocationWhenInUseUsageDescription` no Info.plist. Android:
+permissões de localização já no Manifest.
+
+**Estrutura:** `lib/modules/geopdf/{models,services,screens}/`. Convenção do mapa
+(CrsSimple): `LatLng(lat=y, lng=x)` em pixels do raster, origem inf-esquerda; GPS
+plotado por `lat/lon -> GeoAffine.toUV -> (u*w, v*h)`. Display UTM usa o pipeline de
+ponto (`CoordinateService.toUtmSirgas2000`), independente do mapa.
+
+**Etapas (todas implementadas — commits no branch `feature/geopdf-modulo`):**
+1. ✅ Parser ISO32000 + `coordinate_service`, validados contra `modelo_geopdf.pdf`
+   (`test/geopdf_corners_test.dart` imprime os cantos em UTM).
+2. ✅ Import de PDF + lista de mapas (`test/geopdf_import_test.dart`).
+3. ✅ Tela do mapa (`flutter_map` + raster via `pdfx`, com cache em disco).
+4. ✅ GPS + marcador em tempo real + painel fixo de coordenada UTM SIRGAS 2000.
+
+Testes do módulo rodam em VM (sem device). Render (`pdfx`) e GPS (`geolocator`)
+exigem teste no aparelho.
