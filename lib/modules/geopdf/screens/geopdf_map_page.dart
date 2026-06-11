@@ -74,6 +74,10 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   @override
   void initState() {
     super.initState();
+    debugPrint('🟢 GEOPDF MAP v2 initState — map="${widget.map.title}" '
+        'georef=${widget.map.isGeoreferenced} '
+        'extent lat[${widget.map.minLat}..${widget.map.maxLat}] '
+        'lon[${widget.map.minLon}..${widget.map.maxLon}]');
     _load();
   }
 
@@ -114,6 +118,10 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
         _loading = false;
       });
 
+      debugPrint('🟢 v2 _load done — bounds=$_bounds '
+          'affine=${_affine != null} '
+          'rendered=${_rendered?.width}x${_rendered?.height}');
+
       _startGps();
     } catch (e) {
       if (!mounted) return;
@@ -145,8 +153,13 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       _uv = uv;
     });
 
+    final willCenter = _follow && _insideMap;
+    debugPrint('🟢 v2 _onPosition lat=${pos.latitude.toStringAsFixed(6)} '
+        'lon=${pos.longitude.toStringAsFixed(6)} uv=$uv '
+        'insideMap=$_insideMap follow=$_follow willCenter=$willCenter');
+
     // Só auto-centraliza se a posição estiver DENTRO do mapa.
-    if (_follow && _insideMap) _centerOnGps();
+    if (willCenter) _centerOnGps();
   }
 
   /// Posição dentro da área do mapa (com pequena margem)?
@@ -159,6 +172,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   void _centerOnGps() {
     if (_uv == null || _rendered == null) return;
     final pt = LatLng(_uv![1] * _rendered!.height, _uv![0] * _rendered!.width);
+    debugPrint('🟢 v2 _centerOnGps -> move camera to pt=$pt (uv=$_uv)');
     _mapController.move(pt, _mapController.camera.zoom);
   }
 
@@ -250,7 +264,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.map.title,
+        title: Text('${widget.map.title} · v2',
             style: const TextStyle(color: _green, fontWeight: FontWeight.bold),
             overflow: TextOverflow.ellipsis),
         iconTheme: const IconThemeData(color: _green),
@@ -334,8 +348,10 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
               bounds: _bounds!,
               padding: const EdgeInsets.all(16),
             ),
-            // Trava a câmera dentro da imagem: pan/zoom nunca saem do mapa.
-            cameraConstraint: CameraConstraint.contain(bounds: _bounds!),
+            // Trava o CENTRO da câmera dentro da imagem. Usamos containCenter
+            // (não contain) porque, quando o mapa cabe inteiro na tela, contain
+            // retorna null e deixa a câmera escapar; containCenter nunca falha.
+            cameraConstraint: CameraConstraint.containCenter(bounds: _bounds!),
             minZoom: _fitZoom,
             maxZoom: _fitZoom != null ? _fitZoom! + 4.0 : 8.0,
             backgroundColor: const Color(0xFFE0E0E0),
@@ -344,6 +360,9 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
               if (_fitZoom == null && mounted) {
                 setState(() => _fitZoom = _mapController.camera.zoom);
               }
+              debugPrint('🟢 v2 onMapReady — fitZoom=$_fitZoom '
+                  'camZoom=${_mapController.camera.zoom} '
+                  'camCenter=${_mapController.camera.center}');
             },
             onPositionChanged: (camera, hasGesture) {
               if (hasGesture && _follow) {
