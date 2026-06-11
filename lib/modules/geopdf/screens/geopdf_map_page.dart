@@ -4,9 +4,15 @@
 // com CRS.simple + overlay da imagem. Plota a posição GPS em tempo real sobre
 // o mapa e mostra a coordenada atual em UTM SIRGAS 2000 num painel fixo.
 //
-// Coordenadas do mapa (CrsSimple): LatLng(lat = y, lng = x) em PIXELS da
-// imagem renderizada; origem (0,0) no canto inferior-esquerdo. O GPS é plotado
-// convertendo lat/lon -> (u,v) normalizado (afim) -> pixel (u*width, v*height).
+// Coordenadas do mapa (CrsSimple): NÃO usamos os pixels da imagem diretamente
+// como LatLng — a classe LatLng (latlong2) só aceita lat∈[-90,90] e lon∈[-180,
+// 180] e, em release (asserts removidos), valores fora desse range são CLAMPADOS
+// silenciosamente, fazendo a câmera nunca enquadrar o raster. Em vez disso,
+// escalamos o espaço de pixels para dentro do range válido com um fator único
+// `_scale` (preserva o aspect ratio) via `_pixelToMapCoord(px, py)`:
+//   LatLng(lat = py * _scale, lng = px * _scale), origem (0,0) inf-esquerda.
+// O GPS é plotado convertendo lat/lon -> (u,v) normalizado (afim) -> pixel
+// (u*width, v*height) -> _pixelToMapCoord.
 //
 // Câmera travada nos bounds da imagem (CameraConstraint.contain) e zoom mínimo
 // = mapa inteiro na tela: pan/zoom nunca saem do raster. Quando o GPS está fora
@@ -60,6 +66,17 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   bool _loading = true;
   String? _error;
 
+  // Fator que mapeia pixels da imagem -> coordenada de mapa válida.
+  // height -> latitude (limite ±90) e width -> longitude (limite ±180), então a
+  // latitude é o eixo mais restrito. Escalamos para caber sob 85/175 (margem) em
+  // AMBOS os eixos com o MESMO fator (preserva o aspect ratio do raster).
+  double _scale = 1.0;
+
+  /// Converte um ponto em PIXELS da imagem (px=x, py=y, origem inf-esquerda)
+  /// para a coordenada do mapa (CrsSimple) dentro do range válido de LatLng.
+  LatLng _pixelToMapCoord(double px, double py) =>
+      LatLng(py * _scale, px * _scale);
+
   // Zoom (definido quando o mapa fica pronto: fit = mapa inteiro).
   double? _fitZoom;
 
@@ -108,17 +125,24 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       }
 
       if (!mounted) return;
+      final w = rendered.width.toDouble();
+      final h = rendered.height.toDouble();
+      // Mesmo fator para os dois eixos (mantém aspect ratio). Latitude limitada a
+      // 85 (sob 90) e longitude a 175 (sob 180); pegamos o menor para caber em
+      // ambos os eixos sem clamp.
+      final scale = math.min(85.0 / h, 175.0 / w);
       setState(() {
         _rendered = rendered;
         _affine = affine;
+        _scale = scale;
         _bounds = LatLngBounds(
-          const LatLng(0, 0),
-          LatLng(rendered.height.toDouble(), rendered.width.toDouble()),
+          _pixelToMapCoord(0, 0),
+          _pixelToMapCoord(w, h),
         );
         _loading = false;
       });
 
-      debugPrint('🟢 v2 _load done — bounds=$_bounds '
+      debugPrint('🟢 v2 _load done — bounds=$_bounds scale=$scale '
           'affine=${_affine != null} '
           'rendered=${_rendered?.width}x${_rendered?.height}');
 
@@ -171,7 +195,8 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
 
   void _centerOnGps() {
     if (_uv == null || _rendered == null) return;
-    final pt = LatLng(_uv![1] * _rendered!.height, _uv![0] * _rendered!.width);
+    final pt = _pixelToMapCoord(
+        _uv![0] * _rendered!.width, _uv![1] * _rendered!.height);
     debugPrint('🟢 v2 _centerOnGps -> move camera to pt=$pt (uv=$_uv)');
     _mapController.move(pt, _mapController.camera.zoom);
   }
@@ -412,7 +437,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     final h = _rendered!.height.toDouble();
 
     if (_insideMap) {
-      final pt = LatLng(_uv![1] * h, _uv![0] * w);
+      final pt = _pixelToMapCoord(_uv![0] * w, _uv![1] * h);
       return [
         Marker(point: pt, width: 26, height: 26, child: _gpsMarker()),
       ];
@@ -421,7 +446,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     // Fora do mapa: indicador na borda apontando a direção da posição.
     final cu = _uv![0].clamp(0.0, 1.0);
     final cv = _uv![1].clamp(0.0, 1.0);
-    final pt = LatLng(cv * h, cu * w);
+    final pt = _pixelToMapCoord(cu * w, cv * h);
     // Ângulo a partir do "norte" (v para cima), no sentido horário.
     final angle = math.atan2(_uv![0] - 0.5, _uv![1] - 0.5);
     return [
