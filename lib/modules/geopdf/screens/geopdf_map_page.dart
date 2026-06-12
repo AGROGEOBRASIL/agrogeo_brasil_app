@@ -20,13 +20,18 @@
 // um indicador de direção na borda e um chip "fora do mapa" com distância.
 
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../models/area_measurement_record.dart';
 import '../models/geopdf_map.dart';
@@ -35,6 +40,7 @@ import '../services/coordinate_service.dart';
 import '../services/geopdf_geo_parser.dart';
 import '../services/geopdf_renderer.dart';
 import '../services/geopdf_store.dart';
+import '../services/kml_service.dart';
 import '../services/location_service.dart';
 import '../services/measurement_store.dart';
 import '../widgets/crosshair.dart';
@@ -506,6 +512,150 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     debugPrint('🟢 v2 medição excluída "${rec.name}" — total ${recs.length}');
   }
 
+  // --- Exportar / importar KML ---------------------------------------------
+
+  /// Gera o KML das medições, grava num arquivo temporário e abre o share
+  /// sheet (WhatsApp, e-mail, Drive...). `baseName` vira o nome do .kml.
+  Future<void> _exportKml(List<AreaMeasurementRecord> recs,
+      {required String baseName}) async {
+    if (recs.isEmpty) {
+      _snack('Nada para exportar.');
+      return;
+    }
+    try {
+      final kml = KmlService.buildKml(recs,
+          documentName: '${widget.map.title} — medições');
+      final dir = await getTemporaryDirectory();
+      final fileName = '${_sanitizeFileName(baseName)}.kml';
+      final file = File(p.join(dir.path, fileName));
+      await file.writeAsString(kml, flush: true);
+
+      debugPrint('🟢 v2 KML exportado — ${recs.length} medição(ões) '
+          '-> ${file.path}');
+      await Share.shareXFiles(
+        [
+          XFile(file.path,
+              mimeType: 'application/vnd.google-earth.kml+xml',
+              name: fileName)
+        ],
+        subject: fileName,
+      );
+    } catch (e) {
+      if (mounted) _snack('Não foi possível exportar o KML: $e');
+    }
+  }
+
+  /// Abre o seletor, faz o parse do KML e salva cada polígono como medição
+  /// (área/perímetro RECALCULADOS pelo AreaCalculator). Atualiza [_saved].
+  Future<void> _importKml() async {
+    FilePickerResult? picked;
+    try {
+      picked = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['kml', 'kmz'],
+        withData: false,
+      );
+    } catch (e) {
+      _snack('Falha ao abrir o seletor: $e');
+      return;
+    }
+    if (picked == null || picked.files.isEmpty) return; // cancelado
+
+    final f = picked.files.single;
+    final path = f.path;
+    if (f.name.toLowerCase().endsWith('.kmz')) {
+      _snack('KMZ ainda não é suportado. Extraia o arquivo .kml de dentro do '
+          '.kmz (ele é um .zip) e importe o .kml.');
+      return;
+    }
+    if (path == null) {
+      _snack('Não foi possível acessar o arquivo selecionado.');
+      return;
+    }
+
+    String content;
+    try {
+      content = await File(path).readAsString();
+    } catch (e) {
+      _snack('Não foi possível ler o arquivo: $e');
+      return;
+    }
+
+    List<KmlPolygon> polys;
+    try {
+      polys = KmlService.parse(content);
+    } on FormatException catch (e) {
+      _snack(e.message);
+      return;
+    } catch (e) {
+      _snack('Erro ao interpretar o KML: $e');
+      return;
+    }
+
+    if (polys.isEmpty) {
+      _snack('Nenhum polígono encontrado neste KML.');
+      return;
+    }
+
+    final base = DateTime.now().millisecondsSinceEpoch;
+    var recs = _saved;
+    int imported = 0, outside = 0;
+    for (int i = 0; i < polys.length; i++) {
+      final poly = polys[i];
+      if (poly.verticesLatLon.length < 3) continue;
+      final m = AreaCalculator.fromLatLon(poly.verticesLatLon);
+      final name = (poly.name == null || poly.name!.trim().isEmpty)
+          ? 'Importado ${i + 1}'
+          : poly.name!.trim();
+      final rec = AreaMeasurementRecord(
+        id: '${base + i}',
+        name: name,
+        createdAtMillis: base + i,
+        verticesLatLon: poly.verticesLatLon,
+        areaSqMeters: m.areaSqMeters,
+        perimeterMeters: m.perimeterMeters,
+      );
+      recs = await MeasurementStore.add(widget.map.id, rec);
+      imported++;
+      if (_isPolygonOutsideExtent(poly.verticesLatLon)) outside++;
+    }
+
+    if (!mounted) return;
+    setState(() => _saved = recs);
+    var msg = imported == 1
+        ? '1 medição importada.'
+        : '$imported medições importadas.';
+    if (outside > 0) {
+      msg += outside == 1
+          ? ' 1 está fora deste mapa.'
+          : ' $outside estão fora deste mapa.';
+    }
+    _snack(msg);
+    debugPrint('🟢 v2 KML importado — total=$imported fora=$outside '
+        'salvas=${recs.length}');
+  }
+
+  /// Centroide do polígono fora do extent geográfico do mapa aberto?
+  bool _isPolygonOutsideExtent(List<List<double>> verts) {
+    final m = widget.map;
+    if (!m.hasExtent || verts.isEmpty) return false;
+    double sLat = 0, sLon = 0;
+    for (final p in verts) {
+      sLat += p[0];
+      sLon += p[1];
+    }
+    final lat = sLat / verts.length, lon = sLon / verts.length;
+    return lat < m.minLat! ||
+        lat > m.maxLat! ||
+        lon < m.minLon! ||
+        lon > m.maxLon!;
+  }
+
+  static String _sanitizeFileName(String name) {
+    final s = name.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_').trim();
+    return s.isEmpty ? 'medicoes' : s;
+  }
+
   void _openMeasurementsSheet() {
     showModalBottomSheet<void>(
       context: context,
@@ -542,6 +692,36 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
                               fontWeight: FontWeight.bold,
                               color: _green)),
                     ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+                      child: Row(
+                        children: [
+                          TextButton.icon(
+                            icon: const Icon(Icons.file_upload_outlined,
+                                size: 20),
+                            label: const Text('Importar KML'),
+                            style:
+                                TextButton.styleFrom(foregroundColor: _green),
+                            onPressed: () {
+                              Navigator.pop(ctx);
+                              _importKml();
+                            },
+                          ),
+                          const Spacer(),
+                          TextButton.icon(
+                            icon: const Icon(Icons.ios_share, size: 18),
+                            label: const Text('Exportar todas'),
+                            style: TextButton.styleFrom(
+                                foregroundColor: _savedColor),
+                            onPressed: _saved.isEmpty
+                                ? null
+                                : () => _exportKml(_saved,
+                                    baseName: '${widget.map.title} - medicoes'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1),
                     if (_saved.isEmpty)
                       const Padding(
                         padding: EdgeInsets.fromLTRB(20, 12, 20, 24),
@@ -597,10 +777,14 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
             tooltip: 'Mais',
             onSelected: (v) {
               if (v == 'rename') refresh(() => _renameSaved(rec));
+              if (v == 'export') {
+                _exportKml([rec], baseName: rec.name);
+              }
               if (v == 'delete') refresh(() => _deleteSaved(rec));
             },
             itemBuilder: (_) => const [
               PopupMenuItem(value: 'rename', child: Text('Renomear')),
+              PopupMenuItem(value: 'export', child: Text('Exportar KML')),
               PopupMenuItem(value: 'delete', child: Text('Excluir')),
             ],
           ),
@@ -699,6 +883,35 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
               icon: const Icon(Icons.fit_screen, color: _green),
               tooltip: 'Enquadrar mapa',
               onPressed: _fitToMap,
+            ),
+            PopupMenuButton<String>(
+              icon: const Icon(Icons.more_vert, color: _green),
+              tooltip: 'Mais',
+              onSelected: (v) {
+                if (v == 'import') _importKml();
+                if (v == 'measurements') _openMeasurementsSheet();
+              },
+              itemBuilder: (_) => [
+                const PopupMenuItem(
+                  value: 'import',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.file_upload_outlined),
+                    title: Text('Importar KML'),
+                  ),
+                ),
+                if (_saved.isNotEmpty)
+                  const PopupMenuItem(
+                    value: 'measurements',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.layers),
+                      title: Text('Medições salvas'),
+                    ),
+                  ),
+              ],
             ),
           ],
         ],

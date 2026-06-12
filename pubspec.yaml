@@ -55,6 +55,9 @@ dependencies:
   latlong2: ^0.9.1
   # Módulo GeoPDF — GPS em tempo real
   geolocator: ^13.0.0
+  # Módulo GeoPDF — importar/exportar KML (parsing XML + compartilhamento)
+  xml: ^6.5.0
+  share_plus: ^10.1.4
 
 dev_dependencies:
   flutter_test:

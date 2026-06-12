@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">
+  <Document>
+    <name>Exemplo com namespace e altitude</name>
+    <Placemark>
+      <name>Talhão Norte</name>
+      <description>Polígono de teste com altitude nas coordenadas.</description>
+      <Polygon>
+        <tessellate>1</tessellate>
+        <outerBoundaryIs>
+          <LinearRing>
+            <coordinates>
+              -55.200000,-9.100000,250.0
+              -55.199000,-9.100000,251.5
+              -55.199000,-9.099000,249.0
+              -55.200000,-9.099000,250.0
+              -55.200000,-9.100000,250.0
+            </coordinates>
+          </LinearRing>
+        </outerBoundaryIs>
+      </Polygon>
+    </Placemark>
+    <Placemark>
+      <name>Cerca leste</name>
+      <LineString>
+        <coordinates>
+          -55.198000,-9.101000 -55.197000,-9.101000 -55.197000,-9.100000
+        </coordinates>
+      </LineString>
+    </Placemark>
+    <Placemark>
+      <name>Marco</name>
+      <Point>
+        <coordinates>-55.1985,-9.1005,260</coordinates>
+      </Point>
+    </Placemark>
+  </Document>
+</kml>
