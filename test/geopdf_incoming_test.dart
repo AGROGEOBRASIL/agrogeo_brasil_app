@@ -8,6 +8,8 @@
 // O parse de KML e a persistência (path_provider) são testados/usados em
 // device; aqui ficam só as partes determinísticas.
 
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:agrogeo_brasil_app_main/modules/geopdf/models/geopdf_map.dart';
@@ -41,6 +43,44 @@ void main() {
       expect(incomingFileKind('/tmp/a.kmz'), IncomingFileKind.unknown);
       expect(incomingFileKind('/tmp/a.txt'), IncomingFileKind.unknown);
       expect(incomingFileKind('semextensao'), IncomingFileKind.unknown);
+    });
+  });
+
+  group('sniffFileKind (fallback por conteúdo)', () {
+    test('assinatura %PDF -> pdf', () {
+      final bytes = utf8.encode('%PDF-1.7\n%âãÏÓ\n1 0 obj');
+      expect(sniffFileKind(bytes), IncomingFileKind.pdf);
+    });
+
+    test('XML com <kml e namespace -> kml', () {
+      const kml = '<?xml version="1.0" encoding="UTF-8"?>\n'
+          '<kml xmlns="http://www.opengis.net/kml/2.2"><Document/></kml>';
+      expect(sniffFileKind(utf8.encode(kml)), IncomingFileKind.kml);
+    });
+
+    test('KML com BOM UTF-8 antes da declaração -> kml', () {
+      const kml = '<?xml version="1.0"?><kml><Document/></kml>';
+      final withBom = <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(kml)];
+      expect(sniffFileKind(withBom), IncomingFileKind.kml);
+    });
+
+    test('<kml> sem atributos (case-insensitive) -> kml', () {
+      expect(sniffFileKind(utf8.encode('  <KML>\n<Document/>\n</KML>')),
+          IncomingFileKind.kml);
+    });
+
+    test('binário aleatório -> unknown', () {
+      final bytes = <int>[0x00, 0x01, 0x02, 0xFF, 0xAB, 0x10, 0x42, 0x99];
+      expect(sniffFileKind(bytes), IncomingFileKind.unknown);
+    });
+
+    test('vazio -> unknown', () {
+      expect(sniffFileKind(const []), IncomingFileKind.unknown);
+    });
+
+    test('texto comum sem <kml -> unknown', () {
+      expect(sniffFileKind(utf8.encode('apenas um texto qualquer')),
+          IncomingFileKind.unknown);
     });
   });
 

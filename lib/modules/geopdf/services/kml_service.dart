@@ -35,7 +35,7 @@ class KmlService {
 
   // --- Exportação ----------------------------------------------------------
 
-  /// Gera um KML 2.2 com um <Placemark>/<Polygon> por medição.
+  /// Gera um KML 2.2 com um `<Placemark>`/`<Polygon>` por medição.
   static String buildKml(
     List<AreaMeasurementRecord> recs, {
     String documentName = 'Medições AGROGEO',

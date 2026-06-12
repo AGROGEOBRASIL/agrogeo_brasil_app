@@ -689,7 +689,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
                           shrinkWrap: true,
                           padding: const EdgeInsets.only(bottom: 8),
                           itemCount: _saved.length,
-                          separatorBuilder: (_, __) =>
+                          separatorBuilder: (_, _) =>
                               const Divider(height: 1),
                           itemBuilder: (_, i) =>
                               _savedTile(_saved[i], refresh),

@@ -63,15 +63,18 @@ class MainActivity : FlutterActivity() {
             else -> null
         }
         if (uri == null) return null
-        return copyUriToCache(uri)
+        return copyUriToCache(uri, intent.type)
     }
 
     /** Copia o conteúdo do URI para `cache/incoming/<nome>` e devolve o path. */
-    private fun copyUriToCache(uri: Uri): String? {
+    private fun copyUriToCache(uri: Uri, mimeType: String?): String? {
         return try {
-            val name = displayName(uri) ?: "import_${System.currentTimeMillis()}"
+            val rawName = displayName(uri) ?: "import_${System.currentTimeMillis()}"
+            // O WhatsApp entrega content:// opaco e às vezes nome SEM extensão.
+            // Garante .pdf/.kml a partir do mimeType para o roteador classificar.
+            val name = sanitize(ensureExtension(rawName, mimeType))
             val dir = File(cacheDir, "incoming").apply { mkdirs() }
-            val dest = File(dir, sanitize(name))
+            val dest = File(dir, name)
             val copied = contentResolver.openInputStream(uri)?.use { input ->
                 dest.outputStream().use { output -> input.copyTo(output) }
                 true
@@ -94,6 +97,20 @@ class MainActivity : FlutterActivity() {
             // Sem nome: usa fallback no chamador.
         }
         return name
+    }
+
+    /** Acrescenta .pdf/.kml derivado do mimeType se o nome não tiver extensão
+     *  reconhecida. Para octet-stream (KML do WhatsApp) deixa como está — o
+     *  sniffing de conteúdo no Dart cobre. */
+    private fun ensureExtension(name: String, mimeType: String?): String {
+        val lower = name.lowercase()
+        if (lower.endsWith(".pdf") || lower.endsWith(".kml")) return name
+        val ext = when (mimeType) {
+            "application/pdf" -> ".pdf"
+            "application/vnd.google-earth.kml+xml" -> ".kml"
+            else -> ""
+        }
+        return if (ext.isEmpty()) name else "$name$ext"
     }
 
     private fun sanitize(name: String): String =
