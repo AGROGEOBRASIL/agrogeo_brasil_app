@@ -42,6 +42,7 @@ import '../services/geopdf_renderer.dart';
 import '../services/geopdf_store.dart';
 import '../services/kml_service.dart';
 import '../services/location_service.dart';
+import '../services/measurement_importer.dart';
 import '../services/measurement_store.dart';
 import '../widgets/crosshair.dart';
 import '../widgets/measure_toolbar.dart';
@@ -581,9 +582,9 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       return;
     }
 
-    List<KmlPolygon> polys;
+    KmlImportOutcome outcome;
     try {
-      polys = KmlService.parse(content);
+      outcome = await MeasurementImporter.importKmlString(widget.map, content);
     } on FormatException catch (e) {
       _snack(e.message);
       return;
@@ -592,63 +593,15 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       return;
     }
 
-    if (polys.isEmpty) {
+    if (!mounted) return;
+    if (outcome.imported == 0) {
       _snack('Nenhum polígono encontrado neste KML.');
       return;
     }
-
-    final base = DateTime.now().millisecondsSinceEpoch;
-    var recs = _saved;
-    int imported = 0, outside = 0;
-    for (int i = 0; i < polys.length; i++) {
-      final poly = polys[i];
-      if (poly.verticesLatLon.length < 3) continue;
-      final m = AreaCalculator.fromLatLon(poly.verticesLatLon);
-      final name = (poly.name == null || poly.name!.trim().isEmpty)
-          ? 'Importado ${i + 1}'
-          : poly.name!.trim();
-      final rec = AreaMeasurementRecord(
-        id: '${base + i}',
-        name: name,
-        createdAtMillis: base + i,
-        verticesLatLon: poly.verticesLatLon,
-        areaSqMeters: m.areaSqMeters,
-        perimeterMeters: m.perimeterMeters,
-      );
-      recs = await MeasurementStore.add(widget.map.id, rec);
-      imported++;
-      if (_isPolygonOutsideExtent(poly.verticesLatLon)) outside++;
-    }
-
-    if (!mounted) return;
-    setState(() => _saved = recs);
-    var msg = imported == 1
-        ? '1 medição importada.'
-        : '$imported medições importadas.';
-    if (outside > 0) {
-      msg += outside == 1
-          ? ' 1 está fora deste mapa.'
-          : ' $outside estão fora deste mapa.';
-    }
-    _snack(msg);
-    debugPrint('🟢 v2 KML importado — total=$imported fora=$outside '
-        'salvas=${recs.length}');
-  }
-
-  /// Centroide do polígono fora do extent geográfico do mapa aberto?
-  bool _isPolygonOutsideExtent(List<List<double>> verts) {
-    final m = widget.map;
-    if (!m.hasExtent || verts.isEmpty) return false;
-    double sLat = 0, sLon = 0;
-    for (final p in verts) {
-      sLat += p[0];
-      sLon += p[1];
-    }
-    final lat = sLat / verts.length, lon = sLon / verts.length;
-    return lat < m.minLat! ||
-        lat > m.maxLat! ||
-        lon < m.minLon! ||
-        lon > m.maxLon!;
+    setState(() => _saved = outcome.saved);
+    _snack(MeasurementImporter.summaryMessage(outcome));
+    debugPrint('🟢 v2 KML importado — total=${outcome.imported} '
+        'fora=${outcome.outside} salvas=${outcome.saved.length}');
   }
 
   static String _sanitizeFileName(String name) {

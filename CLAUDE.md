@@ -104,11 +104,12 @@ QGIS 3.36.1, projeto UTM 21S SIRGAS2000):
   +towgs84=0,0,0,0,0,0,0 +units=m +no_defs`). Zona detectada por `floor((lon+180)/6)+1`.
 
 **Dependências do módulo:** `proj4dart`, `pdfx` (nativo), `flutter_map`, `latlong2`,
-`geolocator`. iOS: `NSLocationWhenInUseUsageDescription` no Info.plist. Android:
-permissões de localização já no Manifest.
+`geolocator`, `xml` + `share_plus` (importar/exportar KML), `file_picker`. iOS:
+`NSLocationWhenInUseUsageDescription` no Info.plist. Android: permissões de
+localização já no Manifest.
 
-**Estrutura:** `lib/modules/geopdf/{models,services,screens}/`. Convenção do mapa
-(CrsSimple): `LatLng(lat=y, lng=x)` em pixels do raster, origem inf-esquerda; GPS
+**Estrutura:** `lib/modules/geopdf/{models,services,screens,widgets}/`. Convenção do
+mapa (CrsSimple): `LatLng(lat=y, lng=x)` em pixels do raster, origem inf-esquerda; GPS
 plotado por `lat/lon -> GeoAffine.toUV -> (u*w, v*h)`. Display UTM usa o pipeline de
 ponto (`CoordinateService.toUtmSirgas2000`), independente do mapa.
 
@@ -118,6 +119,41 @@ ponto (`CoordinateService.toUtmSirgas2000`), independente do mapa.
 2. ✅ Import de PDF + lista de mapas (`test/geopdf_import_test.dart`).
 3. ✅ Tela do mapa (`flutter_map` + raster via `pdfx`, com cache em disco).
 4. ✅ GPS + marcador em tempo real + painel fixo de coordenada UTM SIRGAS 2000.
+5. ✅ Medição de área estilo Avenza (mira fixa, Shoelace em UTM, salvar/listar/
+   renomear/excluir; `area_calculator`, `measurement_store`, `test/geopdf_area_test.dart`).
+6. ✅ Importar/exportar KML (`kml_service` + `measurement_importer`,
+   `test/geopdf_kml_test.dart`). Vértices já em WGS84 = datum do KML (sem reprojeção).
+7. ✅ App como handler de PDF/KML do sistema ("Abrir com"). Canal nativo
+   `agrogeo_brasil_app/incoming_files` (MainActivity no Android, AppDelegate no iOS)
+   copia o `content://` para o cache e entrega o path; `incoming_file_router` roteia:
+   PDF -> importador GeoPDF + abre o mapa; KML -> medições no único mapa, ou dialog de
+   escolha, ou aviso se não houver mapa. Parte pura em `test/geopdf_incoming_test.dart`.
 
-Testes do módulo rodam em VM (sem device). Render (`pdfx`) e GPS (`geolocator`)
-exigem teste no aparelho.
+Testes do módulo rodam em VM (sem device). Render (`pdfx`), GPS (`geolocator`),
+share/file-picker e os intents de "Abrir com" exigem teste no aparelho.
+
+**Testar "Abrir com" sem WhatsApp (adb / simulação de intent):**
+O lado nativo lê `ACTION_VIEW`/`ACTION_SEND`, copia o `content://`/`file://` para
+`cache/incoming/` e chama o canal. Para simular abrindo um arquivo já no device:
+
+```bash
+# 1) empurra um arquivo de teste para o device
+adb push test/modelo_geopdf.pdf /sdcard/Download/modelo_geopdf.pdf
+
+# 2) ACTION_VIEW de um PDF (file://) -> deve importar e abrir o mapa
+adb shell am start -a android.intent.action.VIEW \
+  -d "file:///sdcard/Download/modelo_geopdf.pdf" \
+  -t "application/pdf" \
+  -n br.com.agrogeo.agrogeo_brasil_app/.MainActivity
+
+# 3) ACTION_VIEW de um KML (precisa ter ao menos 1 GeoPDF importado antes)
+adb push medicao.kml /sdcard/Download/medicao.kml
+adb shell am start -a android.intent.action.VIEW \
+  -d "file:///sdcard/Download/medicao.kml" \
+  -t "application/vnd.google-earth.kml+xml" \
+  -n br.com.agrogeo.agrogeo_brasil_app/.MainActivity
+```
+
+Para o caminho real do WhatsApp (KML como `application/octet-stream`), basta trocar
+`-t` por `application/octet-stream` — o intent-filter restringe pela extensão `.kml`.
+Cold start: feche o app antes do `am start`; warm: deixe aberto (cai no `onNewIntent`).

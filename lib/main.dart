@@ -4,15 +4,25 @@ import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:syncfusion_flutter_core/core.dart';
 
 import 'firebase_options.dart'; // Gerado pelo FlutterFire CLI
+import 'modules/geopdf/services/incoming_file_router.dart';
+import 'modules/geopdf/services/incoming_file_service.dart';
 import 'screens/login_page.dart'; // Verifique se o caminho está correto
 import 'screens/painel_page.dart'; // Verifique se o caminho está correto
 import 'screens/os_chat.dart'; // Verifique se o caminho está correto
 import 'services/fcm_service.dart'; // Verifique se o caminho está correto
+import 'services/notification_service.dart'; // Novo serviço de notificações
 
 /// Chave global para navegação fora do contexto de widgets
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
+
+/// Chave global do ScaffoldMessenger — permite snackbars fora da árvore de
+/// widgets (ex.: roteamento de arquivos abertos pelo "Abrir com" do sistema).
+final GlobalKey<ScaffoldMessengerState> scaffoldMessengerKey =
+    GlobalKey<ScaffoldMessengerState>();
 
 /// Handler para mensagens recebidas em background
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
@@ -20,32 +30,32 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   WidgetsFlutterBinding.ensureInitialized();
 
   // Inicializa o Firebase para o handler de background.
-  // É importante ter isso caso a app não esteja rodando quando a mensagem chega.
   try {
     await Firebase.initializeApp(
       options: DefaultFirebaseOptions.currentPlatform,
     );
   } catch (e) {
     // Firebase pode já estar inicializado se outro handler de background rodou antes.
-    // Erro de inicialização do Firebase (background handler)
+    debugPrint('Firebase já inicializado em background handler');
   }
 
-  // Mensagem recebida em background
-  // Aqui você pode adicionar lógica para processar a mensagem em background,
-  // como salvar dados localmente ou agendar uma notificação local se necessário.
+  // Processar mensagem em background
+  debugPrint('Mensagem recebida em background: ${message.messageId}');
 }
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Inicializa o Firebase para o app principal (agrogeo-brasil-app)
+  // Configurar licença do Syncfusion ANTES de qualquer uso
+  SyncfusionLicense.registerLicense('Ngo9BigBOggjHTQxAR8/V1NBaF5cXmZCf1FpRmJGdld5fUVHYVZUTXxaS00DNHVRdkdmWXpceHVdRmZdU0dwXkRWYUw=');
+
+  // Inicializa o Firebase para o app principal
   try {
     await Firebase.initializeApp(
       options: DefaultFirebaseOptions.currentPlatform,
     );
   } catch (e) {
-    // Pode acontecer em alguns cenários de hot restart/reload, mas geralmente não em produção.
-    // Erro de inicialização do Firebase (main)
+    debugPrint('Erro ao inicializar Firebase: $e');
   }
 
   // Registra o handler para mensagens FCM em background.
@@ -62,51 +72,142 @@ class AgroGeoApp extends StatefulWidget {
 }
 
 class _AgroGeoAppState extends State<AgroGeoApp> {
+  final NotificationService _notificationService = NotificationService();
+  final FCMService _fcmService = FCMService();
+
   @override
   void initState() {
     super.initState();
 
-    // Inicializa o serviço de FCM para permissões, token e listeners foreground.
-    FCMService()
-        .inicializarNotificacoes(); // Certifique-se que FCMService está implementado corretamente
+    // Inicializar serviços
+    _initializeServices();
 
-    // Listener para mensagens FCM recebidas enquanto o app está em primeiro plano.
+    // Configurar callback de navegação para notificações
+    NotificationNavigator.setNavigationCallback(_navigateToOS);
+
+    // Listener para mensagens FCM recebidas em primeiro plano
     FirebaseMessaging.onMessage.listen((RemoteMessage message) {
-      // Notificação recebida em primeiro plano
-      if (message.notification != null) {
-        // Título e corpo da notificação recebidos
-        // Aqui você pode exibir uma notificação local (snackbar, dialog, etc.)
-        // já que o sistema não mostra notificações heads-up automaticamente para apps em foreground.
+      debugPrint(
+          'Mensagem FCM recebida em foreground: ${message.notification?.title}');
+
+      // O NotificationService já vai lidar com notificações locais
+      // Este listener é útil se você receber notificações de outras fontes
+    });
+
+    // Listener para quando o usuário toca em uma notificação FCM
+    FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
+      final osId = message.data['osId'];
+      if (osId != null) {
+        _navigateToOS(osId);
       }
     });
 
-    // Listener para quando o usuário toca em uma notificação e abre o app (se estava em background/terminado).
-    FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
-      // App aberto via notificação
-      final osId = message.data['osId'];
-      final osTitle = message.data[
-          'osTitle']; // Você mencionou osTitle, mas não está no seu exemplo de payload da CF.
-      // Ajuste conforme a payload real da sua CF.
+    // Verificar se o app foi aberto por uma notificação
+    _checkInitialMessage();
 
-      // Exemplo de navegação para uma tela específica da OS
+    // Arquivos abertos pelo "Abrir com" do sistema (PDF/KML).
+    _setupIncomingFiles();
+  }
+
+  /// Liga o roteamento de arquivos recebidos do sistema (cold + warm start).
+  void _setupIncomingFiles() {
+    final router = IncomingFileRouter(
+      navigatorKey: navigatorKey,
+      messengerKey: scaffoldMessengerKey,
+    );
+    // Warm start: app já aberto recebe um novo arquivo.
+    IncomingFileService.init(router.handle);
+    // Cold start: arquivo que abriu o app. Espera o primeiro frame + um curto
+    // intervalo para o Navigator estar pronto.
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await Future.delayed(const Duration(milliseconds: 600));
+      final path = await IncomingFileService.getInitialFile();
+      if (path != null && path.isNotEmpty) {
+        router.handle(path);
+      }
+    });
+  }
+
+  Future<void> _initializeServices() async {
+    try {
+      // Inicializar FCM Service (para tokens e permissões)
+      await _fcmService.inicializarNotificacoes();
+
+      // Aguardar um pouco para garantir que o usuário esteja autenticado
+      await Future.delayed(const Duration(seconds: 1));
+
+      // Inicializar Notification Service (para monitorar mensagens)
+      final user = FirebaseAuth.instance.currentUser;
+      if (user != null) {
+        await _notificationService.initialize();
+        debugPrint('Serviços de notificação inicializados com sucesso');
+      } else {
+        // Se não houver usuário, configurar listener para quando fizer login
+        FirebaseAuth.instance.authStateChanges().listen((user) async {
+          if (user != null && mounted) {
+            await _notificationService.initialize();
+            debugPrint('Serviços de notificação inicializados após login');
+          }
+        });
+      }
+    } catch (e) {
+      debugPrint('Erro ao inicializar serviços: $e');
+    }
+  }
+
+  Future<void> _checkInitialMessage() async {
+    // Verificar se o app foi aberto através de uma notificação
+    RemoteMessage? initialMessage =
+        await FirebaseMessaging.instance.getInitialMessage();
+
+    if (initialMessage != null) {
+      final osId = initialMessage.data['osId'];
       if (osId != null) {
-        // Adicione os dados que você realmente precisa para a tela OsChatScreen
-        // Os valores 'Cliente' e 'Fazenda' são placeholders.
+        // Aguardar um pouco para garantir que o app esteja pronto
+        await Future.delayed(const Duration(seconds: 2));
+        _navigateToOS(osId);
+      }
+    }
+  }
+
+  // Função para navegar para uma OS específica
+  void _navigateToOS(String osId) async {
+    try {
+      debugPrint('Navegando para OS: $osId');
+
+      // Buscar dados da OS
+      final osDoc = await FirebaseFirestore.instance
+          .collection('ordensServico')
+          .doc(osId)
+          .get();
+
+      if (osDoc.exists && mounted) {
+        final osData = osDoc.data()!;
+
+        // Usar o navigatorKey para navegação global
         navigatorKey.currentState?.push(
           MaterialPageRoute(
             builder: (_) => OsChatScreen(
               osId: osId,
-              osTitle: osTitle ??
-                  "Detalhes da OS", // Use um título padrão se não vier
-              clienteNome: message.data['clienteNome'] ??
-                  'Cliente', // Exemplo, ajuste conforme sua payload
-              nomeFazenda: message.data['nomeFazenda'] ??
-                  'Fazenda', // Exemplo, ajuste conforme sua payload
+              osTitle:
+                  '${osData['tipoServico'] ?? 'OS'} - ${osData['fazenda'] ?? ''}',
+              clienteNome: osData['nomeCliente'] ?? 'Cliente',
+              nomeFazenda: osData['fazenda'] ?? 'Fazenda',
             ),
           ),
         );
+      } else {
+        debugPrint('OS não encontrada: $osId');
       }
-    });
+    } catch (e) {
+      debugPrint('Erro ao navegar para OS: $e');
+    }
+  }
+
+  @override
+  void dispose() {
+    _notificationService.dispose();
+    super.dispose();
   }
 
   @override
@@ -114,6 +215,7 @@ class _AgroGeoAppState extends State<AgroGeoApp> {
     return MaterialApp(
       title: 'AGROGEO BRASIL',
       navigatorKey: navigatorKey,
+      scaffoldMessengerKey: scaffoldMessengerKey,
       theme: ThemeData(
         primarySwatch: Colors.green,
         scaffoldBackgroundColor: const Color(0xFFF0FFF0),
@@ -156,6 +258,22 @@ class _AgroGeoAppState extends State<AgroGeoApp> {
           labelStyle: const TextStyle(color: Colors.black54),
           hintStyle: const TextStyle(color: Colors.black38),
         ),
+        appBarTheme: const AppBarTheme(
+          elevation: 0,
+          backgroundColor: Colors.white,
+          iconTheme: IconThemeData(color: Colors.black87),
+          titleTextStyle: TextStyle(
+            color: Colors.black87,
+            fontSize: 20,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        cardTheme: CardThemeData(
+          elevation: 2,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+        ),
       ),
       home: const AuthWrapper(),
       debugShowCheckedModeBanner: false,
@@ -173,12 +291,30 @@ class AuthWrapper extends StatelessWidget {
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Scaffold(
-            body: Center(child: CircularProgressIndicator()),
+            body: Center(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  CircularProgressIndicator(
+                    valueColor: AlwaysStoppedAnimation<Color>(Colors.green),
+                  ),
+                  SizedBox(height: 20),
+                  Text(
+                    'Carregando...',
+                    style: TextStyle(
+                      fontSize: 16,
+                      color: Colors.grey,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           );
         }
+
         if (snapshot.hasData) {
           // Usuário está logado
-          return const PainelPage(); // Ou sua HomePage/Dashboard principal
+          return const PainelPage();
         } else {
           // Usuário não está logado
           return const LoginPage();
@@ -187,6 +323,3 @@ class AuthWrapper extends StatelessWidget {
     );
   }
 }
-
-// Nota: Certifique-se de que os caminhos de import para 'screens' e 'services'
-// estão corretos conforme a estrutura do seu projeto.
