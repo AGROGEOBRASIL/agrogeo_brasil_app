@@ -73,14 +73,12 @@ class IncomingFileRouter {
   Future<void> handle(String path) async {
     if (_busy) return; // evita reentrância (cold + warm quase simultâneos)
     _busy = true;
-    debugPrint('🟢 incoming handle: $path');
     try {
       // 1ª tentativa: pela extensão. 2ª: sniffing de conteúdo (robusto a
       // content:// opaco sem extensão — WhatsApp, e-mail, Drive...).
       var kind = incomingFileKind(path);
       if (kind == IncomingFileKind.unknown) {
         kind = await _sniffKind(path);
-        debugPrint('🟢 incoming sniff -> $kind');
       }
       switch (kind) {
         case IncomingFileKind.pdf:
@@ -94,8 +92,7 @@ class IncomingFileRouter {
               'Abra um .pdf ou .kml.');
           break;
       }
-    } catch (e) {
-      debugPrint('🟢 incoming erro: $e');
+    } catch (_) {
       _snack('Não foi possível abrir o arquivo.');
     } finally {
       _busy = false;

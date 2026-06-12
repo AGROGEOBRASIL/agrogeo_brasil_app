@@ -1,7 +1,7 @@
 name: agrogeo_brasil_app_main
 description: "App oficial da AGROGEO BRASIL"
 publish_to: 'none'
-version: 1.0.3+13
+version: 1.0.5+16
 
 environment:
   sdk: '>=3.7.0 <4.0.0'

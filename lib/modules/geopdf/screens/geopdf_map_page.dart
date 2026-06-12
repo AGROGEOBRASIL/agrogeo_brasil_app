@@ -130,10 +130,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   @override
   void initState() {
     super.initState();
-    debugPrint('🟢 GEOPDF MAP v2 initState — map="${widget.map.title}" '
-        'georef=${widget.map.isGeoreferenced} '
-        'extent lat[${widget.map.minLat}..${widget.map.maxLat}] '
-        'lon[${widget.map.minLon}..${widget.map.maxLon}]');
     _load();
   }
 
@@ -181,10 +177,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
         _loading = false;
       });
 
-      debugPrint('🟢 v2 _load done — bounds=$_bounds scale=$scale '
-          'affine=${_affine != null} '
-          'rendered=${_rendered?.width}x${_rendered?.height}');
-
       _loadSaved();
       _startGps();
     } catch (e) {
@@ -217,13 +209,8 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       _uv = uv;
     });
 
-    final willCenter = _follow && _insideMap;
-    debugPrint('🟢 v2 _onPosition lat=${pos.latitude.toStringAsFixed(6)} '
-        'lon=${pos.longitude.toStringAsFixed(6)} uv=$uv '
-        'insideMap=$_insideMap follow=$_follow willCenter=$willCenter');
-
     // Só auto-centraliza se a posição estiver DENTRO do mapa.
-    if (willCenter) _centerOnGps();
+    if (_follow && _insideMap) _centerOnGps();
   }
 
   /// Posição dentro da área do mapa (com pequena margem)?
@@ -237,7 +224,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     if (_uv == null || _rendered == null) return;
     final pt = _pixelToMapCoord(
         _uv![0] * _rendered!.width, _uv![1] * _rendered!.height);
-    debugPrint('🟢 v2 _centerOnGps -> move camera to pt=$pt (uv=$_uv)');
     _mapController.move(pt, _mapController.camera.zoom);
   }
 
@@ -278,9 +264,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       ),
     );
     final z = _mapController.camera.zoom;
-    debugPrint('🟢 v2 _applyFit — fitZoom=$z '
-        'camCenter=${_mapController.camera.center} '
-        'minZoom=$z maxZoom=${z + _zoomInRange} setMinZoom=$setMinZoom');
     if (setMinZoom && mounted) {
       setState(() => _fitZoom = z);
     }
@@ -342,8 +325,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
         _updateCrosshairUtm();
       }
     });
-    debugPrint('🟢 v2 medição ${_measureMode ? 'LIGADA' : 'desligada'} '
-        '— vértices=${_vertices.length}');
   }
 
   void _addPoint() {
@@ -356,9 +337,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       _vertices.add(LatLng(lonLat[1], lonLat[0]));
       _recomputeMeasurement();
     });
-    debugPrint('🟢 v2 +ponto #${_vertices.length} '
-        'lat=${lonLat[1].toStringAsFixed(6)} lon=${lonLat[0].toStringAsFixed(6)} '
-        '-> ${_measurement.hectares.toStringAsFixed(4)} ha');
   }
 
   void _undoPoint() {
@@ -367,7 +345,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       _vertices.removeLast();
       _recomputeMeasurement();
     });
-    debugPrint('🟢 v2 desfazer -> ${_vertices.length} vértices');
   }
 
   Future<void> _clearMeasurement() async {
@@ -396,7 +373,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       _vertices.clear();
       _recomputeMeasurement();
     });
-    debugPrint('🟢 v2 medição apagada');
   }
 
   // --- Salvar / gerenciar medições -----------------------------------------
@@ -405,7 +381,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     final recs = await MeasurementStore.loadAll(widget.map.id);
     if (!mounted) return;
     setState(() => _saved = recs);
-    debugPrint('🟢 v2 medições carregadas — ${recs.length}');
   }
 
   Future<void> _saveMeasurement() async {
@@ -434,8 +409,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       _vertices.clear();
       _recomputeMeasurement();
     });
-    debugPrint('🟢 v2 medição salva "${rec.name}" '
-        '${rec.hectares.toStringAsFixed(4)} ha — total ${recs.length}');
     _snack('Medição "${rec.name}" salva.');
   }
 
@@ -510,7 +483,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     final recs = await MeasurementStore.remove(widget.map.id, rec.id);
     if (!mounted) return;
     setState(() => _saved = recs);
-    debugPrint('🟢 v2 medição excluída "${rec.name}" — total ${recs.length}');
   }
 
   // --- Exportar / importar KML ---------------------------------------------
@@ -531,8 +503,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       final file = File(p.join(dir.path, fileName));
       await file.writeAsString(kml, flush: true);
 
-      debugPrint('🟢 v2 KML exportado — ${recs.length} medição(ões) '
-          '-> ${file.path}');
       await Share.shareXFiles(
         [
           XFile(file.path,
@@ -600,8 +570,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     }
     setState(() => _saved = outcome.saved);
     _snack(MeasurementImporter.summaryMessage(outcome));
-    debugPrint('🟢 v2 KML importado — total=${outcome.imported} '
-        'fora=${outcome.outside} salvas=${outcome.saved.length}');
   }
 
   static String _sanitizeFileName(String name) {
@@ -806,7 +774,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('${widget.map.title} · v2',
+        title: Text(widget.map.title,
             style: const TextStyle(color: _green, fontWeight: FontWeight.bold),
             overflow: TextOverflow.ellipsis),
         iconTheme: const IconThemeData(color: _green),
@@ -967,9 +935,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
             ),
             backgroundColor: const Color(0xFFE0E0E0),
             onMapReady: () {
-              final z = _mapController.camera.zoom;
-              final c = _mapController.camera.center;
-              debugPrint('🟢 v2 onMapReady (pré-fit) — camZoom=$z camCenter=$c');
               // initialCameraFit não aplicou de forma confiável (CrsSimple no
               // flutter_map 8.1.1): a câmera vem nos defaults. Forçamos o fit
               // depois do primeiro frame (tamanho já conhecido) e só então
@@ -979,10 +944,6 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
               });
             },
             onPositionChanged: (camera, hasGesture) {
-              debugPrint('🟢 v2 onPositionChanged — zoom=${camera.zoom} '
-                  'minZoom=${_fitZoom ?? _permissiveMinZoom} '
-                  'maxZoom=${_fitZoom != null ? _fitZoom! + _zoomInRange : 8.0} '
-                  'hasGesture=$hasGesture');
               if (hasGesture && _follow) {
                 setState(() => _follow = false);
               }
