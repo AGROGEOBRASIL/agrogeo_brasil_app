@@ -88,14 +88,15 @@ class GeoPdfImporter {
 
     final sizeBytes = await dest.length();
 
-    // Lê o georreferenciamento (não fatal: importa mesmo sem georef).
+    // Lê o georreferenciamento (não fatal: importa mesmo sem georef, mas
+    // guarda o MOTIVO da falha para a UI mostrar em vez de falhar em silêncio).
     bool isGeoref = false;
     int? epsg;
+    String? georefError;
     double? minLat, maxLat, minLon, maxLon;
     try {
       final bytes = await dest.readAsBytes();
       final GeoRegistration reg = GeoPdfGeoParser.parseBytes(bytes);
-      isGeoref = reg.isValid;
       epsg = reg.epsg;
       if (reg.gpts.isNotEmpty) {
         final lats = reg.gpts.map((g) => g[0]);
@@ -105,8 +106,21 @@ class GeoPdfImporter {
         minLon = lons.reduce((a, b) => a < b ? a : b);
         maxLon = lons.reduce((a, b) => a > b ? a : b);
       }
-    } catch (_) {
-      isGeoref = false;
+      if (!reg.isValid) {
+        georefError = 'Pontos de controle insuficientes '
+            '(${reg.gpts.length} em /GPTS; mínimo 3).';
+      } else if (reg.epsg != null && reg.epsg != 4326) {
+        // Todo o pipeline (GeoAffine/GPS/UTM) assume /GPTS em lat/lon WGS84.
+        // Um GeoPDF em CRS projetado seria plotado errado sem aviso.
+        georefError = 'Sistema de coordenadas não suportado '
+            '(EPSG:${reg.epsg}). Exporte o GeoPDF em WGS84 (EPSG:4326).';
+      } else {
+        isGeoref = true;
+      }
+    } on GeoPdfParseException catch (e) {
+      georefError = e.message;
+    } catch (e) {
+      georefError = 'Falha ao ler o georreferenciamento: $e';
     }
 
     final map = GeoPdfMap(
@@ -116,6 +130,7 @@ class GeoPdfImporter {
       sizeBytes: sizeBytes,
       importedAtMillis: int.parse(id),
       isGeoreferenced: isGeoref,
+      georefError: isGeoref ? null : georefError,
       epsg: epsg,
       minLat: minLat,
       maxLat: maxLat,

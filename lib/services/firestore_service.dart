@@ -1,6 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import '../models/imovel.dart';
 import '../models/cliente.dart';
 import 'dart:developer' as developer;
 
@@ -71,38 +70,7 @@ class FirestoreService {
     }
   }
 
-  // Get a stream of 'Imovel' (Fazendas from ordensServico) associated with a client name
-  Stream<List<Imovel>> getFazendasStream(String clienteNome) {
-    developer.log("Buscando fazendas para o cliente: $clienteNome",
-        name: "FirestoreService");
-    try {
-      // Query 'ordensServico' collection where 'nomeCliente' matches
-      // IMPORTANT: This query requires a Firestore index on the 'nomeCliente' field in the 'ordensServico' collection.
-      // Create this index in your Firebase console.
-      return _db
-          .collection('ordensServico')
-          .where('nomeCliente', isEqualTo: clienteNome)
-          // .orderBy('criadoEm', descending: true) // Add ordering if needed (requires composite index)
-          .snapshots()
-          .map((snapshot) {
-        developer.log(
-            "Recebidos ${snapshot.docs.length} documentos de ordensServico para $clienteNome",
-            name: "FirestoreService");
-        return snapshot.docs.map((doc) => Imovel.fromFirestore(doc)).toList();
-      }).handleError((error) {
-        developer.log("Erro no stream de fazendas para $clienteNome: $error",
-            name: "FirestoreService");
-        if (error is FirebaseException && error.code == 'failed-precondition') {
-          developer.log(
-              "Erro: Índice do Firestore provavelmente ausente para a consulta 'ordensServico' por 'nomeCliente'. Crie o índice no console do Firebase.",
-              name: "FirestoreService");
-        }
-        return <Imovel>[]; // Return empty list on error
-      });
-    } catch (e) {
-      developer.log("Erro ao criar stream de fazendas: $e",
-          name: "FirestoreService");
-      return Stream.value(<Imovel>[]); // Return empty stream on error
-    }
-  }
+  // getFazendasStream (consulta por nomeCliente) foi removido: as rules do
+  // Firestore só autorizam filtro por clienteUid/gestorId — a query era
+  // negada em produção e não tinha nenhum call site (P2 da auditoria).
 }

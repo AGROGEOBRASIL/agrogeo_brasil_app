@@ -6,11 +6,10 @@ import 'dart:developer' as developer;
 import 'package:path_provider/path_provider.dart';
 import 'package:dio/dio.dart';
 import 'package:open_filex/open_filex.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'dart:io';
-import 'dart:convert'; // Para funções de codificação/decodificação
 import 'package:firebase_storage/firebase_storage.dart'; // Import para Firebase Storage
 import 'package:intl/intl.dart';
+import 'package:agrogeo_brasil_app_main/screens/pdf_viewer_screen.dart'; // NOVO IMPORT
 
 // Modelo para representar um anexo de arquivo
 class Anexo {
@@ -40,12 +39,21 @@ class Anexo {
   }
 }
 
+// NOVO: Modelo para representar um subitem
+class SubitemDisplayInfo {
+  final String nome;
+  final String observacao;
+
+  SubitemDisplayInfo({required this.nome, required this.observacao});
+}
+
 // Modelo para representar uma etapa combinada com seu progresso e anexos
 class EtapaComProgresso {
   final String id;
   final String nome;
   final String status; // "Concluído", "Em Andamento", "Pendente"
-  final String observacao;
+  final String observacao; // Observação da etapa principal
+  final List<SubitemDisplayInfo> subitens; // NOVO: Observações dos subitens
   final List<Anexo> anexos; // Anexos diretamente da OS (se houver)
   final String caminhoPastaEtapa; // Caminho no Storage para documentos da etapa
 
@@ -54,6 +62,7 @@ class EtapaComProgresso {
     required this.nome,
     this.status = "Pendente", // Valor padrão
     this.observacao = '',
+    this.subitens = const [], // NOVO
     this.anexos = const [],
     required this.caminhoPastaEtapa,
   });
@@ -66,6 +75,8 @@ class OsDetalhesEtapasPage extends StatefulWidget {
   final String nomeFazenda;
   final String tipoServicoOs;
   final Timestamp dataCriacaoOs; // Adicionado para construir o caminho da pasta
+  // 'cliente' (padrão) ou 'gestor' — define o remetente no chat.
+  final String modoAcesso;
 
   const OsDetalhesEtapasPage({
     super.key,
@@ -75,6 +86,7 @@ class OsDetalhesEtapasPage extends StatefulWidget {
     required this.nomeFazenda,
     required this.tipoServicoOs, // Receber o tipo de serviço da OS
     required this.dataCriacaoOs, // Receber a data de criação da OS
+    this.modoAcesso = 'cliente',
   });
 
   @override
@@ -175,6 +187,7 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
           osTitle: widget.osTitle,
           clienteNome: widget.nomeCliente,
           nomeFazenda: widget.nomeFazenda,
+          modoAcesso: widget.modoAcesso,
         ),
       ),
     );
@@ -186,6 +199,7 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
 
     developer.log('Tentando visualizar URL: $urlCorrigida para ${anexo.nome}',
         name: 'OsDetalhesEtapasPage._visualizarArquivo');
+
     if (urlCorrigida.isEmpty) {
       developer.log('URL do anexo está vazia.',
           name: 'OsDetalhesEtapasPage._visualizarArquivo');
@@ -197,6 +211,22 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
       return;
     }
 
+    // NOVA FUNCIONALIDADE: Se for PDF, abre no visualizador interno
+    if (anexo.tipo.toLowerCase() == 'pdf') {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (context) => PDFViewerScreen(
+            pdfUrl: urlCorrigida,
+            pdfTitle: anexo.nome,
+            isFromFirebase: true,
+          ),
+        ),
+      );
+      return;
+    }
+
+    // Para outros tipos de arquivo, abre externamente
     final Uri uri = Uri.parse(urlCorrigida);
     try {
       if (await canLaunchUrl(uri)) {
@@ -229,9 +259,10 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
     String urlCorrigida = _corrigirUrlStorage(anexo.url);
 
     if (urlCorrigida.isEmpty) {
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
             content: Text('URL do arquivo inválida para download.')));
+      }
       return;
     }
 
@@ -241,88 +272,123 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
       });
     }
 
-    PermissionStatus status;
-    if (Platform.isIOS) {
-      status = await Permission.photos
-          .request(); // iOS usa permissão de fotos para salvar na galeria
-    } else {
-      // Android e outras plataformas
-      status = await Permission.storage.request();
-    }
-
-    if (status.isGranted) {
-      try {
-        Directory? dir;
-        if (Platform.isAndroid) {
-          dir =
-              await getExternalStorageDirectory(); // ou getApplicationDocumentsDirectory();
-        } else if (Platform.isIOS) {
-          dir = await getApplicationDocumentsDirectory();
-        }
-
-        if (dir == null) {
-          if (mounted)
-            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                content:
-                    Text('Não foi possível obter o diretório de download.')));
-          if (mounted)
-            setState(() {
-              _isDownloading = false;
-            });
-          return;
-        }
-
-        String savePath = "${dir.path}/${anexo.nome}";
-        developer.log('Caminho para salvar: $savePath',
-            name: 'OsDetalhesEtapasPage._baixarArquivo');
-
-        await _dio.download(
-          urlCorrigida,
-          savePath,
-          onReceiveProgress: (received, total) {
-            if (total != -1) {
-              developer.log(
-                  "Progresso: ${(received / total * 100).toStringAsFixed(0)}%",
-                  name: 'OsDetalhesEtapasPage._baixarArquivo');
+    try {
+      // Obter diretório de downloads
+      Directory? dir;
+      
+      if (Platform.isAndroid) {
+        // Primeiro tenta acessar a pasta Downloads pública
+        final downloadsDir = Directory('/storage/emulated/0/Download');
+        if (await downloadsDir.exists()) {
+          dir = downloadsDir;
+        } else {
+          // Se não conseguir, usa o diretório externo do app
+          dir = await getExternalStorageDirectory();
+          if (dir != null) {
+            // Navega até a pasta Downloads do dispositivo
+            String newPath = "";
+            List<String> paths = dir.path.split("/");
+            for (int x = 1; x < paths.length; x++) {
+              String folder = paths[x];
+              if (folder != "Android") {
+                newPath += "/" + folder;
+              } else {
+                break;
+              }
             }
-          },
-        );
+            newPath = newPath + "/Download";
+            dir = Directory(newPath);
+            
+            // Cria a pasta se não existir
+            if (!await dir.exists()) {
+              await dir.create(recursive: true);
+            }
+          }
+        }
+      } else if (Platform.isIOS) {
+        dir = await getApplicationDocumentsDirectory();
+      }
 
+      if (dir == null) {
+        throw Exception('Não foi possível obter o diretório de download');
+      }
+
+      // Nome do arquivo limpo para evitar problemas
+      String nomeArquivoLimpo = anexo.nome.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
+      String savePath = "${dir.path}/$nomeArquivoLimpo";
+      
+      developer.log('Baixando para: $savePath',
+          name: 'OsDetalhesEtapasPage._baixarArquivo');
+
+      // Baixar o arquivo
+      await _dio.download(
+        urlCorrigida,
+        savePath,
+        onReceiveProgress: (received, total) {
+          if (total != -1) {
+            developer.log(
+                "Progresso: ${(received / total * 100).toStringAsFixed(0)}%",
+                name: 'OsDetalhesEtapasPage._baixarArquivo');
+          }
+        },
+        options: Options(
+          headers: {
+            'Accept': '*/*',
+          },
+          responseType: ResponseType.bytes,
+          followRedirects: true,
+          validateStatus: (status) {
+            return status! < 500;
+          },
+        ),
+      );
+
+      // Verificar se o arquivo foi salvo
+      final file = File(savePath);
+      if (await file.exists()) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text(
-                  'Download de "${anexo.nome}" concluído! Salvo em: ${dir.path}'),
+              content: Text('Download concluído! Salvo em: ${dir.path}'),
+              backgroundColor: Colors.green,
               action: SnackBarAction(
                 label: 'ABRIR',
-                onPressed: () {
-                  OpenFilex.open(savePath);
+                textColor: Colors.white,
+                onPressed: () async {
+                  final result = await OpenFilex.open(savePath);
+                  if (result.type != ResultType.done) {
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text('Erro ao abrir arquivo: ${result.message}'),
+                          backgroundColor: Colors.red,
+                        ),
+                      );
+                    }
+                  }
                 },
               ),
-              duration: const Duration(seconds: 7),
+              duration: const Duration(seconds: 5),
             ),
           );
         }
-      } catch (e) {
-        developer.log('Erro durante o download: $e',
-            name: 'OsDetalhesEtapasPage._baixarArquivo');
-        if (mounted)
-          ScaffoldMessenger.of(context)
-              .showSnackBar(SnackBar(content: Text('Erro no download: $e')));
-      } finally {
-        if (mounted) {
-          setState(() {
-            _isDownloading = false;
-          });
-        }
+      } else {
+        throw Exception('Arquivo não foi salvo corretamente');
       }
-    } else {
-      developer.log('Permissão de armazenamento negada.',
+      
+    } catch (e) {
+      developer.log('Erro durante o download: $e',
           name: 'OsDetalhesEtapasPage._baixarArquivo');
-      if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text(
-                'Permissão de armazenamento negada para realizar o download.')));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Erro no download: ${e.toString()}'),
+            backgroundColor: Colors.red,
+            duration: const Duration(seconds: 5),
+          ),
+        );
+      }
+    } finally {
       if (mounted) {
         setState(() {
           _isDownloading = false;
@@ -418,6 +484,45 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
     }
   }
 
+  // NOVO: Widget para construir a lista de subitens
+  Widget _buildSubitens(List<SubitemDisplayInfo> subitens) {
+    if (subitens.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(left: 34, top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Observações dos Subitens:',
+            style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.bold,
+                color: Colors.grey[800]),
+          ),
+          const SizedBox(height: 4),
+          ...subitens.map((sub) => Padding(
+                padding: const EdgeInsets.only(bottom: 4.0),
+                child: RichText(
+                  text: TextSpan(
+                    style: TextStyle(fontSize: 14, color: Colors.grey[700]),
+                    children: [
+                      TextSpan(
+                        text: '• ${sub.nome}: ',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      TextSpan(text: sub.observacao),
+                    ],
+                  ),
+                ),
+              )),
+        ],
+      ),
+    );
+  }
+
   // Método para construir o widget de anexos
   Widget _buildAnexos(List<Anexo> anexos) {
     if (anexos.isEmpty) return const SizedBox.shrink();
@@ -479,11 +584,8 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
               foregroundColor: Colors.white,
             ),
             onPressed: () {
-              final pasta =
-                  'clientes/${widget.nomeCliente}/fazendas/${widget.nomeFazenda}/'
-                  '${_normalizarNomeServico(widget.tipoServicoOs)} '
-                  '${_formatarDataParaPasta(widget.dataCriacaoOs)}/'
-                  'etapas/${_normalizeFolderName(etapa.nome)}';
+              // CORREÇÃO: Usar o caminho da etapa que já foi construído
+              final pasta = etapa.caminhoPastaEtapa;
 
               // Navegar para a tela de documentos
               Navigator.push(
@@ -497,6 +599,27 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
         ),
       ],
     );
+  }
+
+  // NOVO: Função auxiliar para extrair anexos
+  List<Anexo> _parseAnexos(Map<String, dynamic> osData, String etapaId) {
+    List<Anexo> anexosDaOs = [];
+    if (osData.containsKey('anexos') &&
+        osData['anexos'] is Map &&
+        osData['anexos'].containsKey(etapaId) &&
+        osData['anexos'][etapaId] is List) {
+      anexosDaOs = (osData['anexos'][etapaId] as List).map((anexoMap) {
+        Anexo anexo = Anexo.fromMap(anexoMap);
+        // Corrigir URL do Storage para cada anexo
+        anexo = Anexo(
+          nome: anexo.nome,
+          url: _corrigirUrlStorage(anexo.url),
+          tipo: anexo.tipo,
+        );
+        return anexo;
+      }).toList();
+    }
+    return anexosDaOs;
   }
 
   @override
@@ -532,7 +655,7 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
           ],
         ),
         centerTitle: true,
-        actions: [],
+        actions: const [],
       ),
       body: StreamBuilder<DocumentSnapshot>(
         stream: FirebaseFirestore.instance
@@ -565,7 +688,6 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
 
           Map<String, dynamic> osData =
               osSnapshot.data!.data() as Map<String, dynamic>;
-          // String tipoServico = osData['tipoServico'] ?? ''; // Usar o tipoServico passado pelo widget
           Map<String, dynamic> progressoData =
               (osData['progresso'] as Map<String, dynamic>?) ?? {};
 
@@ -576,6 +698,26 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
                     child: Text('Tipo de serviço não definido para esta OS.',
                         style: TextStyle(fontSize: 16),
                         textAlign: TextAlign.center)));
+          }
+
+          // CORREÇÃO: Ler o 'caminhoPasta' do Firestore
+          String caminhoBaseOs = osData['caminhoPasta'] as String? ?? '';
+          if (caminhoBaseOs.isEmpty) {
+            // Se o campo 'caminhoPasta' não existir,
+            // volte a usar a lógica de reconstrução como um fallback.
+            developer.log(
+                'Campo "caminhoPasta" vazio, reconstruindo manualmente...',
+                name: 'OsDetalhesEtapasPage');
+            String nomeServicoNormalizado =
+                _normalizarNomeServico(widget.tipoServicoOs);
+            String dataFormatada =
+                _formatarDataParaPasta(widget.dataCriacaoOs);
+            caminhoBaseOs =
+                'clientes/${widget.nomeCliente}/fazendas/${widget.nomeFazenda}/$nomeServicoNormalizado $dataFormatada';
+          }
+          // Garante que o caminho base termina com /
+          if (!caminhoBaseOs.endsWith('/')) {
+            caminhoBaseOs += '/';
           }
 
           return FutureBuilder<QuerySnapshot>(
@@ -620,17 +762,127 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
                   tipoTrabalhoSnapshot.data!.docs.first;
               Map<String, dynamic> tipoTrabalhoData =
                   tipoTrabalhoDoc.data() as Map<String, dynamic>;
-              List<String> nomesEtapasDefinidas = [];
 
-              if (tipoTrabalhoData.containsKey('etapas') &&
+              // Preparar a lista de etapas com progresso
+              List<EtapaComProgresso> listaEtapasComProgresso = [];
+
+              // ***** LÓGICA DE LEITURA CORRIGIDA *****
+              // Tenta ler o 'checklist' (estrutura complexa)
+              if (tipoTrabalhoData.containsKey('checklist') &&
+                  tipoTrabalhoData['checklist'] is List &&
+                  (tipoTrabalhoData['checklist'] as List).isNotEmpty) {
+                
+                // CASO 1: Estrutura completa de checklist (com subitens)
+                developer.log('Lendo estrutura de "checklist"...',
+                    name: 'OsDetalhesEtapasPage');
+                List<dynamic> checklist = tipoTrabalhoData['checklist'] as List;
+
+                for (var etapaData in checklist) {
+                  if (etapaData is Map<String, dynamic>) {
+                    String nomeEtapa =
+                        etapaData['nome'] as String? ?? 'Etapa sem nome';
+                    String etapaId =
+                        nomeEtapa.replaceAll(' ', '_').toLowerCase();
+
+                    Map<String, dynamic> progressoEtapaMap =
+                        progressoData[etapaId] as Map<String, dynamic>? ?? {};
+                    String statusEtapa = _inferStatus(progressoEtapaMap);
+                    String caminhoPastaEtapa =
+                        '${caminhoBaseOs}etapas/${_normalizeFolderName(nomeEtapa)}';
+
+                    // ---- PARSE SUBITEMS ----
+                    List<SubitemDisplayInfo> subitensList = [];
+                    if (etapaData.containsKey('subitens') &&
+                        etapaData['subitens'] is List) {
+                      List<dynamic> subitensDef =
+                          etapaData['subitens'] as List;
+                      Map<String, dynamic> progressoSubitensMap =
+                          progressoEtapaMap['subitens']
+                                  as Map<String, dynamic>? ??
+                              {};
+
+                      for (int i = 0; i < subitensDef.length; i++) {
+                        var subitemData = subitensDef[i];
+                        if (subitemData is Map<String, dynamic>) {
+                          String nomeSubitem =
+                              subitemData['nome'] as String? ??
+                                  'Subitem sem nome';
+                          
+                          // Replica a lógica de ID do painel JS
+                          String subitemId = '${etapaId}_subitem_$i'; 
+                          
+                          Map<String, dynamic> progressoSubitem =
+                              progressoSubitensMap[subitemId]
+                                      as Map<String, dynamic>? ??
+                                  {};
+                          String obsSubitem =
+                              progressoSubitem['observacao'] as String? ?? '';
+
+                          // Adiciona à lista apenas se houver observação
+                          if (obsSubitem.isNotEmpty) {
+                            subitensList.add(SubitemDisplayInfo(
+                              nome: nomeSubitem,
+                              observacao: obsSubitem,
+                            ));
+                          }
+                        }
+                      }
+                    }
+                    // ---- END PARSE SUBITEMS ----
+
+                    // Parse Anexos
+                    List<Anexo> anexosDaOs = _parseAnexos(osData, etapaId);
+
+                    listaEtapasComProgresso.add(EtapaComProgresso(
+                      id: etapaId,
+                      nome: nomeEtapa,
+                      status: statusEtapa,
+                      observacao:
+                          progressoEtapaMap['observacao']?.toString() ?? '',
+                      anexos: anexosDaOs,
+                      caminhoPastaEtapa: caminhoPastaEtapa,
+                      subitens: subitensList, // ADICIONADO
+                    ));
+                  }
+                }
+              }
+              // Se 'checklist' não existir, tenta ler 'etapas' (estrutura antiga)
+              else if (tipoTrabalhoData.containsKey('etapas') &&
                   tipoTrabalhoData['etapas'] is List &&
                   (tipoTrabalhoData['etapas'] as List).isNotEmpty) {
-                nomesEtapasDefinidas = (tipoTrabalhoData['etapas'] as List)
-                    .map((etapa) => etapa.toString())
-                    .toList();
+                
+                // CASO 2: Fallback para estrutura simples (List<String>)
+                developer.log('Lendo estrutura de "etapas"...',
+                    name: 'OsDetalhesEtapasPage');
+                List<String> nomesEtapasDefinidas =
+                    (tipoTrabalhoData['etapas'] as List)
+                        .map((etapa) => etapa.toString())
+                        .toList();
+
+                for (String nomeEtapa in nomesEtapasDefinidas) {
+                  String etapaId = nomeEtapa.replaceAll(' ', '_').toLowerCase();
+                  Map<String, dynamic> progressoEtapaMap =
+                      progressoData[etapaId] as Map<String, dynamic>? ?? {};
+
+                  String statusEtapa = _inferStatus(progressoEtapaMap);
+                  String caminhoPastaEtapa =
+                      '${caminhoBaseOs}etapas/${_normalizeFolderName(nomeEtapa)}';
+                  List<Anexo> anexosDaOs = _parseAnexos(osData, etapaId);
+
+                  listaEtapasComProgresso.add(EtapaComProgresso(
+                    id: etapaId,
+                    nome: nomeEtapa,
+                    status: statusEtapa,
+                    observacao:
+                        progressoEtapaMap['observacao']?.toString() ?? '',
+                    anexos: anexosDaOs,
+                    caminhoPastaEtapa: caminhoPastaEtapa,
+                    subitens: [], // Sem subitens nesta lógica
+                  ));
+                }
               }
 
-              if (nomesEtapasDefinidas.isEmpty) {
+              if (listaEtapasComProgresso.isEmpty) {
                 return const Center(
                     child: Padding(
                         padding: EdgeInsets.all(16.0),
@@ -640,66 +892,7 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
                             textAlign: TextAlign.center)));
               }
 
-              // Construir o caminho base para a pasta da OS no Storage
-              String nomeServicoNormalizado =
-                  _normalizarNomeServico(widget.tipoServicoOs);
-              String dataFormatada =
-                  _formatarDataParaPasta(widget.dataCriacaoOs);
-              String caminhoBaseOs =
-                  'clientes/${widget.nomeCliente}/fazendas/${widget.nomeFazenda}/$nomeServicoNormalizado $dataFormatada';
-
-              // Preparar a lista de etapas com progresso
-              List<EtapaComProgresso> listaEtapasComProgresso = [];
-
-              // Para cada etapa definida no tipo de trabalho
-              for (String nomeEtapa in nomesEtapasDefinidas) {
-                String etapaId = nomeEtapa.replaceAll(' ', '_').toLowerCase();
-                Map<String, dynamic> progressoEtapaMap =
-                    progressoData[etapaId] as Map<String, dynamic>? ?? {};
-
-                String statusEtapa = _inferStatus(progressoEtapaMap);
-
-                // Construir o caminho para a pasta da etapa no Storage usando o nome normalizado
-                final pastaNormalizada = _normalizeFolderName(nomeEtapa);
-                String caminhoPastaEtapa =
-                    '$caminhoBaseOs/etapas/$pastaNormalizada';
-
-                // Verificar se há anexos específicos para esta etapa na OS
-                List<Anexo> anexosDaOs = [];
-                if (osData.containsKey('anexos') &&
-                    osData['anexos'] is Map &&
-                    osData['anexos'].containsKey(etapaId) &&
-                    osData['anexos'][etapaId] is List) {
-                  anexosDaOs =
-                      (osData['anexos'][etapaId] as List).map((anexoMap) {
-                    Anexo anexo = Anexo.fromMap(anexoMap);
-                    // Corrigir URL do Storage para cada anexo
-                    anexo = Anexo(
-                      nome: anexo.nome,
-                      url: _corrigirUrlStorage(anexo.url),
-                      tipo: anexo.tipo,
-                    );
-                    return anexo;
-                  }).toList();
-                }
-
-                // Adicionar à lista de etapas com progresso
-                listaEtapasComProgresso.add(EtapaComProgresso(
-                  id: etapaId,
-                  nome: nomeEtapa,
-                  status: statusEtapa,
-                  observacao: progressoEtapaMap['observacao']?.toString() ?? '',
-                  anexos: anexosDaOs, // Mantém os anexos originais da OS
-                  caminhoPastaEtapa: caminhoPastaEtapa,
-                ));
-              }
-
-              if (listaEtapasComProgresso.isEmpty) {
-                return const Center(
-                    child: Text(
-                        'Nenhuma etapa encontrada para este tipo de serviço.',
-                        style: TextStyle(fontSize: 16)));
-              }
+              // ***** FIM DA LÓGICA DE LEITURA *****
 
               return ListView.builder(
                   padding: const EdgeInsets.symmetric(
@@ -766,6 +959,8 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
                                               fontSize: 14,
                                               color: Colors.grey[700])),
                                     ),
+                                    
+                                    // Observação Principal
                                     if (etapa.observacao.isNotEmpty)
                                       Padding(
                                         padding: const EdgeInsets.only(
@@ -774,8 +969,13 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
                                             'Observação: ${etapa.observacao}',
                                             style: TextStyle(
                                                 fontSize: 14,
+                                                fontStyle: FontStyle.italic,
                                                 color: Colors.grey[700])),
                                       ),
+
+                                    // NOVO: Exibir observações dos subitens
+                                    _buildSubitens(etapa.subitens),
+
                                     const SizedBox(height: 10),
 
                                     // Anexos da OS para esta etapa
@@ -800,8 +1000,8 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
       floatingActionButton: FloatingActionButton(
         onPressed: _abrirChat,
         backgroundColor: Colors.green[700],
-        child: const Icon(Icons.chat, color: Colors.white),
         tooltip: 'Abrir Chat da OS',
+        child: const Icon(Icons.chat, color: Colors.white),
       ),
     );
   }
@@ -810,10 +1010,10 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
 // Classe para visualização de documentos da etapa
 class DocumentosEtapaPage extends StatefulWidget {
   final String pasta;
-  const DocumentosEtapaPage({Key? key, required this.pasta}) : super(key: key);
+  const DocumentosEtapaPage({super.key, required this.pasta});
 
   @override
-  _DocumentosEtapaPageState createState() => _DocumentosEtapaPageState();
+  State<DocumentosEtapaPage> createState() => _DocumentosEtapaPageState();
 }
 
 class _DocumentosEtapaPageState extends State<DocumentosEtapaPage> {
@@ -943,6 +1143,22 @@ class _DocumentosEtapaPageState extends State<DocumentosEtapaPage> {
 
   Future<void> _visualizarArquivo(Reference ref, String url) async {
     try {
+      // NOVA FUNCIONALIDADE: Se for PDF, abre no visualizador interno
+      if (ref.name.toLowerCase().endsWith('.pdf')) {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (context) => PDFViewerScreen(
+              pdfUrl: url,
+              pdfTitle: ref.name,
+              isFromFirebase: true,
+            ),
+          ),
+        );
+        return;
+      }
+
+      // Para outros tipos de arquivo, abre externamente
       final Uri uri = Uri.parse(url);
       if (await canLaunchUrl(uri)) {
         await launchUrl(uri, mode: LaunchMode.externalApplication);
@@ -981,100 +1197,132 @@ class _DocumentosEtapaPageState extends State<DocumentosEtapaPage> {
       _downloadProgress = 0.0;
     });
 
-    PermissionStatus status;
-    if (Platform.isIOS) {
-      status = await Permission.photos.request();
-    } else {
-      status = await Permission.storage.request();
-    }
-
-    if (status.isGranted) {
-      try {
-        Directory? dir;
-        if (Platform.isAndroid) {
+    try {
+      // Obter diretório de downloads
+      Directory? dir;
+      
+      if (Platform.isAndroid) {
+        // Primeiro tenta acessar a pasta Downloads pública
+        final downloadsDir = Directory('/storage/emulated/0/Download');
+        if (await downloadsDir.exists()) {
+          dir = downloadsDir;
+        } else {
+          // Se não conseguir, usa o diretório externo do app
           dir = await getExternalStorageDirectory();
-        } else if (Platform.isIOS) {
-          dir = await getApplicationDocumentsDirectory();
+          if (dir != null) {
+            // Navega até a pasta Downloads do dispositivo
+            String newPath = "";
+            List<String> paths = dir.path.split("/");
+            for (int x = 1; x < paths.length; x++) {
+              String folder = paths[x];
+              if (folder != "Android") {
+                newPath += "/" + folder;
+              } else {
+                break;
+              }
+            }
+            newPath = newPath + "/Download";
+            dir = Directory(newPath);
+            
+            // Cria a pasta se não existir
+            if (!await dir.exists()) {
+              await dir.create(recursive: true);
+            }
+          }
         }
+      } else if (Platform.isIOS) {
+        dir = await getApplicationDocumentsDirectory();
+      }
 
-        if (dir == null) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                  content:
-                      Text('Não foi possível obter o diretório de download.')),
+      if (dir == null) {
+        throw Exception('Não foi possível obter o diretório de download');
+      }
+
+      // Nome do arquivo limpo para evitar problemas
+      String nomeArquivoLimpo = ref.name.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
+      String savePath = "${dir.path}/$nomeArquivoLimpo";
+      
+      developer.log('Baixando para: $savePath',
+          name: 'DocumentosEtapaPage._baixarArquivo');
+
+      await _dio.download(
+        url,
+        savePath,
+        onReceiveProgress: (received, total) {
+          if (total != -1) {
+            setState(() {
+              _downloadProgress = received / total;
+            });
+            developer.log(
+              "Progresso: ${(_downloadProgress * 100).toStringAsFixed(0)}%",
+              name: 'DocumentosEtapaPage',
             );
           }
-          setState(() {
-            _isDownloading = false;
-          });
-          return;
-        }
-
-        String savePath = "${dir.path}/${ref.name}";
-        developer.log('Caminho para salvar: $savePath',
-            name: 'DocumentosEtapaPage');
-
-        await _dio.download(
-          url,
-          savePath,
-          onReceiveProgress: (received, total) {
-            if (total != -1) {
-              setState(() {
-                _downloadProgress = received / total;
-              });
-              developer.log(
-                "Progresso: ${(_downloadProgress * 100).toStringAsFixed(0)}%",
-                name: 'DocumentosEtapaPage',
-              );
-            }
+        },
+        options: Options(
+          headers: {
+            'Accept': '*/*',
           },
-        );
+          responseType: ResponseType.bytes,
+          followRedirects: true,
+          validateStatus: (status) {
+            return status! < 500;
+          },
+        ),
+      );
 
+      // Verificar se o arquivo foi salvo
+      final file = File(savePath);
+      if (await file.exists()) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text(
-                  'Download de "${ref.name}" concluído! Salvo em: ${dir.path}'),
+              content: Text('Download concluído! Salvo em: ${dir.path}'),
+              backgroundColor: Colors.green,
               action: SnackBarAction(
                 label: 'ABRIR',
-                onPressed: () {
-                  OpenFilex.open(savePath);
+                textColor: Colors.white,
+                onPressed: () async {
+                  final result = await OpenFilex.open(savePath);
+                  if (result.type != ResultType.done) {
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text('Erro ao abrir arquivo: ${result.message}'),
+                          backgroundColor: Colors.red,
+                        ),
+                      );
+                    }
+                  }
                 },
               ),
-              duration: const Duration(seconds: 7),
+              duration: const Duration(seconds: 5),
             ),
           );
         }
-      } catch (e) {
-        developer.log('Erro durante o download: $e',
-            name: 'DocumentosEtapaPage');
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Erro no download: $e')),
-          );
-        }
-      } finally {
-        if (mounted) {
-          setState(() {
-            _isDownloading = false;
-            _downloadProgress = 0.0;
-          });
-        }
+      } else {
+        throw Exception('Arquivo não foi salvo corretamente');
       }
-    } else {
-      developer.log('Permissão de armazenamento negada.',
-          name: 'DocumentosEtapaPage');
+
+    } catch (e) {
+      developer.log('Erro durante o download: $e',
+          name: 'DocumentosEtapaPage._baixarArquivo');
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-              content: Text(
-                  'Permissão de armazenamento negada para realizar o download.')),
+          SnackBar(
+            content: Text('Erro no download: ${e.toString()}'),
+            backgroundColor: Colors.red,
+            duration: const Duration(seconds: 5),
+          ),
         );
       }
-      setState(() {
-        _isDownloading = false;
-      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isDownloading = false;
+          _downloadProgress = 0.0;
+        });
+      }
     }
   }
 
@@ -1245,8 +1493,8 @@ class _DocumentosEtapaPageState extends State<DocumentosEtapaPage> {
                               LinearProgressIndicator(
                                 value: _downloadProgress,
                                 backgroundColor: Colors.grey[700],
-                                valueColor:
-                                    AlwaysStoppedAnimation<Color>(Colors.green),
+                                valueColor: const AlwaysStoppedAnimation<Color>(
+                                    Colors.green),
                               ),
                               const SizedBox(height: 4),
                               Text(

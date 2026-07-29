@@ -44,10 +44,12 @@ class GeoRegistration {
   double get bboxWidth => viewportBBox[2] - viewportBBox[0];
   double get bboxHeight => viewportBBox[3] - viewportBBox[1];
 
-  /// Validação mínima: precisa de pelo menos 2 pares de controle (ideal 4)
-  /// e mesma quantidade de gpts/lpts.
+  /// Validação mínima: a transformação afim (mínimos quadrados) precisa de
+  /// pelo menos 3 pontos de controle não colineares — o QGIS grava 4. Com só
+  /// 2 a matriz normal é singular e o mapa falharia ao abrir, mesmo o arquivo
+  /// aparecendo como "georreferenciado".
   bool get isValid =>
-      gpts.length >= 2 && gpts.length == lpts.length;
+      gpts.length >= 3 && gpts.length == lpts.length;
 
   @override
   String toString() =>

@@ -60,7 +60,8 @@ class _GeoPdfListPageState extends State<GeoPdfListPage> {
       _snack(
         map.isGeoreferenced
             ? 'Mapa importado: ${map.title}'
-            : 'Importado, mas sem georreferenciamento ISO32000: ${map.title}',
+            : 'Importado sem georreferenciamento — '
+                '${map.georefError ?? 'ISO32000 ausente'}',
         color: map.isGeoreferenced ? _green : Colors.orange[800]!,
       );
     } else {
@@ -116,6 +117,8 @@ class _GeoPdfListPageState extends State<GeoPdfListPage> {
             _detailRow('Importado em', _formatDate(map.importedAt)),
             _detailRow('Georreferenciado',
                 map.isGeoreferenced ? 'Sim (EPSG:${map.epsg})' : 'Não'),
+            if (!map.isGeoreferenced && map.georefError != null)
+              _detailRow('Motivo', map.georefError!),
             if (map.hasExtent) ...[
               const SizedBox(height: 8),
               const Text('Extensão (lat/lon):',

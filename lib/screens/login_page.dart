@@ -1,14 +1,15 @@
 import 'package:flutter/material.dart';
+import 'dart:developer' as developer;
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mask_text_input_formatter/mask_text_input_formatter.dart';
-// Removido import não utilizado: import 'package:url_launcher/url_launcher.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 // Importe as suas páginas reais
 import 'painel_page.dart';
-import 'primeiro_acesso_page.dart';
 import 'recuperar_senha_page.dart';
+import 'cadastro_page.dart';
+import '../services/acesso_usuario_service.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
@@ -24,7 +25,6 @@ class _LoginPageState extends State<LoginPage> {
   bool _isLoading = false;
 
   final FirebaseAuth _auth = FirebaseAuth.instance;
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
   final _cpfMaskFormatter = MaskTextInputFormatter(
     mask: '###.###.###-##',
@@ -38,44 +38,9 @@ class _LoginPageState extends State<LoginPage> {
     super.dispose();
   }
 
-  // CORREÇÃO: Função para obter CPF sem máscara
+  // Função para obter CPF sem máscara
   String _getUnmaskedCpf() {
     return _cpfMaskFormatter.getUnmaskedText();
-  }
-
-  // CORREÇÃO: Função para buscar dados do cliente (incluindo email e ID do documento) pelo CPF SEM MÁSCARA no campo 'cpfCnpj'
-  Future<Map<String, dynamic>?> _getClientDataByUnmaskedCpf(
-      String unmaskedCpf) async {
-    // Verificando cliente com CPF (sem máscara)
-    if (unmaskedCpf.isEmpty) {
-      // CPF sem máscara está vazio
-      return null;
-    }
-    try {
-      // Busca na coleção 'clientes' pelo campo 'cpfCnpj'
-      final querySnapshot = await _firestore
-          .collection('clientes')
-          .where('cpfCnpj',
-              isEqualTo: unmaskedCpf) // <-- CORRIGIDO: Campo e valor
-          .limit(1)
-          .get();
-
-      if (querySnapshot.docs.isNotEmpty) {
-        final clientDoc = querySnapshot.docs.first;
-        // Cliente encontrado
-        // Retorna o email, nome e o ID do documento
-        return {
-          'email': clientDoc.data()['email'] as String?,
-          'nome': clientDoc.data()['nome'] as String?,
-          'docId': clientDoc.id, // ID aleatório do documento
-        };
-      }
-      // Nenhum cliente encontrado com o CPF no campo 'cpfCnpj'
-      return null;
-    } catch (e) {
-      // Erro ao buscar dados do cliente pelo CPF
-      return null;
-    }
   }
 
   Future<void> _signIn() async {
@@ -85,43 +50,33 @@ class _LoginPageState extends State<LoginPage> {
       _isLoading = true;
     });
 
-    // CORREÇÃO: Obter CPF SEM máscara para a busca no Firestore
-    final unmaskedCpf = _getUnmaskedCpf();
+    final unmaskedCpf = _getUnmaskedCpf(); // só dígitos
     final password = _passwordController.text;
-    // Iniciando login para CPF (sem máscara)
 
     try {
-      // 1. Buscar dados do cliente (incluindo email) pelo CPF SEM MÁSCARA no campo 'cpfCnpj'
-      final clientData = await _getClientDataByUnmaskedCpf(unmaskedCpf);
+      // 1) Login 100% DETERMINÍSTICO: o e-mail de Auth de todo cliente é
+      //    "{cpf}@agrogeo.app" (contas normalizadas via normalizar-email-login.js).
+      //    Nenhuma leitura de `clientes` ANTES do login -> compatível com a regra
+      //    definitiva. O e-mail real do cliente fica em clientes.emailContato.
+      final email = '$unmaskedCpf@agrogeo.app';
+      await _auth.signInWithEmailAndPassword(email: email, password: password);
 
-      if (clientData == null || clientData['email'] == null) {
-        // CPF não encontrado ou sem email associado
-        _handleLoginError('CPF não encontrado ou não associado a um email.');
-        return;
-      }
-
-      final email = clientData['email'] as String;
-      final clientName = clientData['nome'] as String? ?? 'Cliente';
-      final clientDocId =
-          clientData['docId'] as String; // ID do documento Firestore
-      // Cliente encontrado. Tentando autenticar no Auth...
-
-      // 2. Tentar autenticar com Firebase Auth usando o email encontrado
-      await _auth.signInWithEmailAndPassword(
-        email: email,
-        password: password,
-      );
-      // Autenticação no Auth bem-sucedida
-
-      // 3. Se autenticado, salvar dados localmente (ID do documento e nome)
-      // Salvando dados localmente (SharedPreferences)...
+      // 2) JÁ AUTENTICADO: LIMPA qualquer sessão antiga antes de resolver o
+      //    contexto do usuário ATUAL (cliente x gestor) por authUid.
+      final uid = _auth.currentUser!.uid;
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
-          'clienteDocId', clientDocId); // Salva o ID do Documento
-      await prefs.setString('clienteNome', clientName);
-      // Dados salvos. Navegando para o Painel...
+      await AcessoUsuarioService.limparSessao(prefs);
 
-      // 4. Navegar para o painel
+      final dados = await AcessoUsuarioService.resolverAcesso(uid);
+      await AcessoUsuarioService.salvar(dados);
+
+      developer.log(
+        'LOGIN_OK uid=$uid clienteDocId=${dados.clienteDocId} '
+        'nome=${dados.clienteNome} isGestor=${dados.isGestor} '
+        'modoAcesso=${dados.modoAcesso}',
+        name: 'LoginPage',
+      );
+
       if (mounted) {
         Navigator.pushReplacement(
           context,
@@ -129,26 +84,211 @@ class _LoginPageState extends State<LoginPage> {
         );
       }
     } on FirebaseAuthException catch (e) {
-      String message;
-      if (e.code == 'user-not-found' ||
-          e.code == 'wrong-password' ||
-          e.code == 'invalid-credential') {
-        message = 'CPF ou senha inválidos.';
-      } else if (e.code == 'invalid-email') {
-        message = 'Erro interno: formato de email inválido associado ao CPF.';
-      } else {
-        message = 'Ocorreu um erro no login. Tente novamente.';
-        // FirebaseAuthException: ${e.code} - ${e.message}
-      }
-      _handleLoginError(message);
+      final msg = (e.code == 'user-not-found' ||
+              e.code == 'wrong-password' ||
+              e.code == 'invalid-credential')
+          ? 'CPF ou senha inválidos.'
+          : (e.code == 'invalid-email')
+              ? 'Erro interno: e-mail inválido associado ao CPF.'
+              : 'Ocorreu um erro no login. Tente novamente.';
+      _handleLoginError(msg);
     } catch (e) {
-      // Erro inesperado no login
       _handleLoginError('Ocorreu um erro inesperado. Tente novamente.');
     } finally {
       if (mounted && _isLoading) {
         setState(() {
           _isLoading = false;
         });
+      }
+    }
+  }
+
+  // Dialog de "CPF não encontrado" (marketing/WhatsApp). Mantido no arquivo,
+  // mas não é mais acionado: com o login direto, um CPF inexistente vira
+  // `invalid-credential` no Auth (indistinguível de senha errada).
+  // ignore: unused_element
+  void _showCpfNotFoundDialog() {
+    if (mounted) {
+      setState(() {
+        _isLoading = false;
+      });
+
+      showDialog(
+        context: context,
+        barrierDismissible: true,
+        builder: (BuildContext context) {
+          return AlertDialog(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            title: Row(
+              children: [
+                Icon(Icons.info_outline, color: Colors.orange[700], size: 28),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Text(
+                    'CPF não encontrado',
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.black87,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Entre em contato com a Agrogeo Brasil e descubra como podemos te ajudar a realizar o seu imóvel nos aspectos fundiário, ambiental e jurídico.',
+                    style: TextStyle(
+                      fontSize: 15,
+                      height: 1.5,
+                      color: Colors.black87,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFE8F5E9),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: const Color(0xFF4CAF50).withValues(alpha: 0.3),
+                        width: 1,
+                      ),
+                    ),
+                    child: const Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.check_circle,
+                                color: Color(0xFF4CAF50), size: 20),
+                            SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Análise gratuita',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  color: Color(0xFF2E7D32),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        SizedBox(height: 8),
+                        Text(
+                          'Identificamos o que já existe sobre o seu imóvel nos órgãos oficiais — CAR, CCIR, ITR, SIGEF, titulação e muito mais.',
+                          style: TextStyle(fontSize: 13, height: 1.4),
+                        ),
+                        SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Icon(Icons.folder_special,
+                                color: Color(0xFF4CAF50), size: 20),
+                            SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Organização completa',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  color: Color(0xFF2E7D32),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        SizedBox(height: 8),
+                        Text(
+                          'Organizamos todos os documentos disponíveis da sua propriedade e deixamos tudo acessível na palma da sua mão, dentro do Painel Agrogeo.',
+                          style: TextStyle(fontSize: 13, height: 1.4),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Text(
+                        '🌱',
+                        style: TextStyle(fontSize: 20),
+                      ),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Fale conosco e veja em que estágio está a sua documentação.',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                            color: Color(0xFF2E7D32),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text(
+                  'Fechar',
+                  style: TextStyle(color: Colors.grey),
+                ),
+              ),
+              ElevatedButton.icon(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  _openWhatsApp();
+                },
+                icon: const Icon(Icons.chat, size: 20),
+                label: const Text('Falar com a Agrogeo'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF25D366), // WhatsApp green
+                  foregroundColor: Colors.white,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      );
+    }
+  }
+
+  // ✅ NOVO: Função para abrir WhatsApp
+  Future<void> _openWhatsApp() async {
+    // Número da Agrogeo Brasil
+    const phoneNumber = '5593984144452'; // (93) 98414-4452
+    const message = 'Olá! Gostaria de saber mais sobre os serviços da Agrogeo Brasil.';
+    
+    final whatsappUrl = Uri.parse(
+      'https://wa.me/$phoneNumber?text=${Uri.encodeComponent(message)}',
+    );
+
+    try {
+      if (await canLaunchUrl(whatsappUrl)) {
+        await launchUrl(
+          whatsappUrl,
+          mode: LaunchMode.externalApplication,
+        );
+      } else {
+        if (mounted) {
+          _showErrorSnackbar('Não foi possível abrir o WhatsApp');
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        _showErrorSnackbar('Erro ao abrir WhatsApp: $e');
       }
     }
   }
@@ -168,6 +308,11 @@ class _LoginPageState extends State<LoginPage> {
         SnackBar(
           content: Text(message),
           backgroundColor: Colors.red,
+          behavior: SnackBarBehavior.floating,
+          margin: const EdgeInsets.all(16),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(8),
+          ),
         ),
       );
     }
@@ -180,10 +325,13 @@ class _LoginPageState extends State<LoginPage> {
     );
   }
 
-  void _goToFirstAccess() {
+  // CRIAR CONTA — caminho ÚNICO (substituiu o antigo "Primeiro acesso"):
+  // a tela reconhece sozinha se o CPF é de cliente (cria o acesso vinculado)
+  // ou não (cria conta de visitante com os Mapas de Campo). Sem duplicidade.
+  void _goToCadastro() {
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (context) => const PrimeiroAcessoPage()),
+      MaterialPageRoute(builder: (context) => const CadastroPage()),
     );
   }
 
@@ -270,20 +418,12 @@ class _LoginPageState extends State<LoginPage> {
                     },
                   ),
                   const SizedBox(height: 24),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      TextButton(
-                        onPressed: _isLoading ? null : _goToForgotPassword,
-                        child: const Text('Esqueci minha senha',
-                            style: TextStyle(color: primaryColor)),
-                      ),
-                      TextButton(
-                        onPressed: _isLoading ? null : _goToFirstAccess,
-                        child: const Text('Primeiro acesso',
-                            style: TextStyle(color: primaryColor)),
-                      ),
-                    ],
+                  Center(
+                    child: TextButton(
+                      onPressed: _isLoading ? null : _goToForgotPassword,
+                      child: const Text('Esqueci minha senha',
+                          style: TextStyle(color: primaryColor)),
+                    ),
                   ),
                   const SizedBox(height: 24),
                   _isLoading
@@ -293,15 +433,26 @@ class _LoginPageState extends State<LoginPage> {
                           onPressed: _signIn,
                           child: const Text('Entrar'),
                         ),
-                  const SizedBox(height: 32),
+                  const SizedBox(height: 12),
+                  OutlinedButton(
+                    onPressed: _isLoading ? null : _goToCadastro,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: primaryColor,
+                      side: const BorderSide(color: primaryColor),
+                    ),
+                    child: const Text('Criar minha conta'),
+                  ),
+                  const SizedBox(height: 24),
                   const Text(
-                    'v1.0.0', // Atualize conforme necessário
+                    'v1.0.3',
                     textAlign: TextAlign.center,
                     style: TextStyle(color: Colors.grey, fontSize: 12),
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'Seu CPF deve estar vinculado a um cliente existente.\nSe tiver dúvidas, entre em contato conosco.',
+                    'Já tem login? Entre com CPF e senha.\n'
+                    'Primeira vez no app (cliente ou não)? Toque em '
+                    '"Criar minha conta".',
                     textAlign: TextAlign.center,
                     style: TextStyle(color: Colors.grey, fontSize: 12),
                   ),

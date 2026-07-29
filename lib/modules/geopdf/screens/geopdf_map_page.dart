@@ -11,8 +11,9 @@
 // escalamos o espaço de pixels para dentro do range válido com um fator único
 // `_scale` (preserva o aspect ratio) via `_pixelToMapCoord(px, py)`:
 //   LatLng(lat = py * _scale, lng = px * _scale), origem (0,0) inf-esquerda.
-// O GPS é plotado convertendo lat/lon -> (u,v) normalizado (afim) -> pixel
-// (u*width, v*height) -> _pixelToMapCoord.
+// O GPS é plotado convertendo lat/lon -> (u,v) do viewport (afim) -> fração da
+// PÁGINA (GeoPdfPageMapper, respeita o /BBox do viewport — o mapa pode ocupar
+// só parte da página) -> pixel (fx*width, fy*height) -> _pixelToMapCoord.
 //
 // Câmera travada nos bounds da imagem (CameraConstraint.contain) e zoom mínimo
 // = mapa inteiro na tela: pan/zoom nunca saem do raster. Quando o GPS está fora
@@ -77,7 +78,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
 
   RenderedPage? _rendered;
   LatLngBounds? _bounds;
-  GeoAffine? _affine;
+  GeoPdfPageMapper? _mapper;
   bool _loading = true;
   String? _error;
 
@@ -147,15 +148,15 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     try {
       final rendered = await GeoPdfRenderer.renderFirstPage(widget.map);
 
-      GeoAffine? affine;
+      GeoPdfPageMapper? mapper;
       if (widget.map.isGeoreferenced) {
         try {
           final bytes =
               await (await GeoPdfStore.fileFor(widget.map)).readAsBytes();
           final reg = GeoPdfGeoParser.parseBytes(bytes);
-          affine = GeoAffine.fromRegistration(reg);
+          mapper = GeoPdfPageMapper.fromRegistration(reg);
         } catch (_) {
-          affine = null;
+          mapper = null;
         }
       }
 
@@ -168,7 +169,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
       final scale = math.min(85.0 / h, 175.0 / w);
       setState(() {
         _rendered = rendered;
-        _affine = affine;
+        _mapper = mapper;
         _scale = scale;
         _bounds = LatLngBounds(
           _pixelToMapCoord(0, 0),
@@ -201,7 +202,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   void _onPosition(Position pos) {
     if (!mounted) return;
     final utm = CoordinateService.toUtmSirgas2000(pos.latitude, pos.longitude);
-    final uv = _affine?.toUV(pos.longitude, pos.latitude);
+    final uv = _mapper?.toUV(pos.longitude, pos.latitude);
 
     setState(() {
       _position = pos;
@@ -221,9 +222,8 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   }
 
   void _centerOnGps() {
-    if (_uv == null || _rendered == null) return;
-    final pt = _pixelToMapCoord(
-        _uv![0] * _rendered!.width, _uv![1] * _rendered!.height);
+    final pt = _uv == null ? null : _uvToMapCoord(_uv![0], _uv![1]);
+    if (pt == null) return;
     _mapController.move(pt, _mapController.camera.zoom);
   }
 
@@ -275,26 +275,36 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
     );
   }
 
-  // --- Conversão mapa <-> geográfico (afim) --------------------------------
+  // --- Conversão mapa <-> geográfico (viewport + afim) ----------------------
+  //
+  // O /BBox do viewport pode cobrir só PARTE da página (GeoPDFs do painel têm
+  // cabeçalho/margens/rodapé ao redor do mapa), então (u,v) do viewport e
+  // fração do raster da página NÃO são a mesma coisa — o GeoPdfPageMapper
+  // converte entre os dois espaços.
 
-  /// Coordenada do mapa (CrsSimple) -> [lon, lat] graus, via afim INVERSA.
-  /// mapCoord -> pixel (÷ _scale) -> uv -> lon/lat (GeoAffine.toLonLat).
-  /// Retorna null se não houver afim/raster.
-  List<double>? _mapCoordToLonLat(LatLng mapCoord) {
-    if (_affine == null || _rendered == null) return null;
-    final px = mapCoord.longitude / _scale;
-    final py = mapCoord.latitude / _scale;
-    final u = px / _rendered!.width;
-    final v = py / _rendered!.height;
-    return _affine!.toLonLat(u, v); // [lon, lat]
+  /// (u,v) do viewport georreferenciado -> coordenada do mapa (CrsSimple):
+  /// uv -> fração da página (mapper) -> pixel do raster -> _pixelToMapCoord.
+  LatLng? _uvToMapCoord(double u, double v) {
+    if (_mapper == null || _rendered == null) return null;
+    final f = _mapper!.uvToPageFraction(u, v);
+    return _pixelToMapCoord(f[0] * _rendered!.width, f[1] * _rendered!.height);
   }
 
-  /// lat/lon graus -> coordenada do mapa (CrsSimple), MESMO pipeline do GPS:
-  /// lon/lat -> uv (GeoAffine.toUV) -> pixel -> _pixelToMapCoord.
+  /// Coordenada do mapa (CrsSimple) -> [lon, lat] graus, caminho inverso:
+  /// mapCoord -> pixel (÷ _scale) -> fração da página -> lon/lat (mapper).
+  /// Retorna null se não houver georreferenciamento/raster.
+  List<double>? _mapCoordToLonLat(LatLng mapCoord) {
+    if (_mapper == null || _rendered == null) return null;
+    final fx = mapCoord.longitude / _scale / _rendered!.width;
+    final fy = mapCoord.latitude / _scale / _rendered!.height;
+    return _mapper!.pageFractionToLonLat(fx, fy); // [lon, lat]
+  }
+
+  /// lat/lon graus -> coordenada do mapa (CrsSimple), MESMO pipeline do GPS.
   LatLng? _latLonToMapCoord(double lat, double lon) {
-    if (_affine == null || _rendered == null) return null;
-    final uv = _affine!.toUV(lon, lat);
-    return _pixelToMapCoord(uv[0] * _rendered!.width, uv[1] * _rendered!.height);
+    if (_mapper == null) return null;
+    final uv = _mapper!.toUV(lon, lat);
+    return _uvToMapCoord(uv[0], uv[1]);
   }
 
   // --- Medição de área -----------------------------------------------------
@@ -1001,7 +1011,7 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   /// Camadas das medições salvas (visíveis): polígono azul semitransparente,
   /// contorno e um label discreto (nome · área) no centroide.
   List<Widget> _buildSavedLayers() {
-    if (_saved.isEmpty || _affine == null || _rendered == null) {
+    if (_saved.isEmpty || _mapper == null || _rendered == null) {
       return const [];
     }
     final polygons = <Polygon>[];
@@ -1127,21 +1137,20 @@ class _GeoPdfMapPageState extends State<GeoPdfMapPage> {
   }
 
   List<Marker> _buildMarkers() {
-    if (_uv == null || _rendered == null) return [];
-    final w = _rendered!.width.toDouble();
-    final h = _rendered!.height.toDouble();
+    if (_uv == null) return [];
 
     if (_insideMap) {
-      final pt = _pixelToMapCoord(_uv![0] * w, _uv![1] * h);
+      final pt = _uvToMapCoord(_uv![0], _uv![1]);
+      if (pt == null) return [];
       return [
         Marker(point: pt, width: 26, height: 26, child: _gpsMarker()),
       ];
     }
 
-    // Fora do mapa: indicador na borda apontando a direção da posição.
-    final cu = _uv![0].clamp(0.0, 1.0);
-    final cv = _uv![1].clamp(0.0, 1.0);
-    final pt = _pixelToMapCoord(cu * w, cv * h);
+    // Fora do mapa: indicador na borda da ÁREA GEORREFERENCIADA (viewport)
+    // apontando a direção da posição.
+    final pt = _uvToMapCoord(_uv![0].clamp(0.0, 1.0), _uv![1].clamp(0.0, 1.0));
+    if (pt == null) return [];
     // Ângulo a partir do "norte" (v para cima), no sentido horário.
     final angle = math.atan2(_uv![0] - 0.5, _uv![1] - 0.5);
     return [

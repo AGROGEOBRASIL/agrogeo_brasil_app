@@ -117,22 +117,9 @@ class OsService {
     });
   }
 
-  // Alternativamente, se você buscar pelo CPF que está na OS (e esse CPF é o do usuário logado)
-  // Isso requer que o campo 'cpfCliente' na OS seja o CPF do usuário logado no app.
-  Stream<List<OrdemServico>> getOrdensServicoStreamByCpf(String cpfCliente) {
-    if (cpfCliente.isEmpty) return Stream.value([]);
-    return _firestore
-        .collection('ordensServico')
-        .where('cpfCliente',
-            isEqualTo: cpfCliente) // Filtra pelo CPF do cliente
-        // .orderBy('criadoEm', descending: true)
-        .snapshots()
-        .map((snapshot) {
-      return snapshot.docs
-          .map((doc) => OrdemServico.fromFirestore(doc))
-          .toList();
-    });
-  }
+  // getOrdensServicoStreamByCpf foi removido: as rules do Firestore só
+  // autorizam filtro por clienteUid/gestorId — a query por CPF era negada em
+  // produção e não tinha nenhum call site (P2 da auditoria).
 
   // Obter uma única Ordem de Serviço
   Future<OrdemServico?> getOrdemServicoById(String osId) async {
@@ -150,7 +137,10 @@ class OsService {
 
   // --- Etapas da Ordem de Serviço ---
 
-  // Stream para etapas de uma O.S. específica
+  // Stream para etapas de uma O.S. específica.
+  // RESERVADO: sem call site hoje, mas será necessário na Fase B do plano de
+  // O.S. Composta (quando o app deixar de listar filhas e precisar agregar
+  // etapas no pai). Não remover.
   Stream<List<EtapaOS>> getEtapasStream(String osId) {
     if (osId.isEmpty) return Stream.value([]);
     return _firestore

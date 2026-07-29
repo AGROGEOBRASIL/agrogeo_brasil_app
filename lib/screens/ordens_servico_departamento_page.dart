@@ -1,20 +1,25 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:intl/intl.dart'; // Para formatação de data
 // import 'package:agrogeo_brasil_app_main/screens/os_chat.dart'; // Comentado pois a navegação primária mudou
 import 'package:agrogeo_brasil_app_main/screens/os_detalhes_etapas_page.dart'; // IMPORT ADICIONADO
+import 'package:agrogeo_brasil_app_main/models/acesso_contexto.dart';
 import 'dart:developer' as developer;
 
 class OrdensServicoDepartamentoPage extends StatefulWidget {
   final String nomeCliente;
   final String nomeFazenda;
   final String departamento;
+  final AcessoContexto acesso;
 
   const OrdensServicoDepartamentoPage({
     super.key,
     required this.nomeCliente,
     required this.nomeFazenda,
     required this.departamento,
+    this.acesso = const AcessoContexto.cliente(),
   });
 
   @override
@@ -26,6 +31,51 @@ class _OrdensServicoDepartamentoPageState
     extends State<OrdensServicoDepartamentoPage> {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
+  bool get _ehGestor => widget.acesso.ehGestor;
+
+  // Stream base:
+  //  - cliente: filtra por clienteUid/fazenda/departamento (índice atual).
+  //  - gestor : filtra por gestorId + clienteUid(alvo) + fazenda + departamento
+  //             na PRÓPRIA query (só igualdades — não exige índice composto).
+  //             Sem alvo válido a query usa um sentinela impossível: fail-closed.
+  Stream<QuerySnapshot> _streamOrdens() {
+    if (_ehGestor) {
+      final alvo = widget.acesso.gestorValido
+          ? widget.acesso.clienteUidAlvo!
+          : '__sem_alvo__';
+      return _firestore
+          .collection('ordensServico')
+          .where('gestorId', isEqualTo: widget.acesso.gestorId)
+          .where('clienteUid', isEqualTo: alvo)
+          .where('fazenda', isEqualTo: widget.nomeFazenda)
+          .where('departamentoRelacionado', isEqualTo: widget.departamento)
+          .snapshots();
+    }
+    return _firestore
+        .collection('ordensServico')
+        .where('clienteUid', isEqualTo: FirebaseAuth.instance.currentUser?.uid)
+        .where('fazenda', isEqualTo: widget.nomeFazenda)
+        .where('departamentoRelacionado', isEqualTo: widget.departamento)
+        .snapshots();
+  }
+
+  // Defesa em profundidade no modo gestor: reaplica os filtros da query.
+  // FAIL-CLOSED: sem alvo válido, nada é exibido (nunca liberar tudo).
+  List<QueryDocumentSnapshot> _filtrarDocs(List<QueryDocumentSnapshot> docs) {
+    if (!_ehGestor) return docs;
+    if (!widget.acesso.gestorValido) return const [];
+    final alvo = widget.acesso.clienteUidAlvo;
+    return docs.where((doc) {
+      final data = doc.data() as Map<String, dynamic>;
+      final fazendaOk =
+          (data['fazenda'] ?? '').toString() == widget.nomeFazenda;
+      final deptoOk =
+          (data['departamentoRelacionado'] ?? '').toString() == widget.departamento;
+      final donoOk = (data['clienteUid'] ?? '').toString() == alvo;
+      return fazendaOk && deptoOk && donoOk;
+    }).toList();
+  }
+
   // Função de diagnóstico detalhado
   Future<void> _runDetailedDiagnosis() async {
     developer.log(
@@ -34,10 +84,16 @@ class _OrdensServicoDepartamentoPageState
     developer.log('Cliente para diagnóstico: [${widget.nomeCliente}]',
         name: 'OrdensServicoDepartamentoPage');
     try {
-      final querySnapshot = await _firestore
-          .collection('ordensServico')
-          .where('nomeCliente', isEqualTo: widget.nomeCliente)
-          .get();
+      final querySnapshot = _ehGestor
+          ? await _firestore
+              .collection('ordensServico')
+              .where('gestorId', isEqualTo: widget.acesso.gestorId)
+              .get()
+          : await _firestore
+              .collection('ordensServico')
+              .where('clienteUid',
+                  isEqualTo: FirebaseAuth.instance.currentUser?.uid)
+              .get();
 
       developer.log(
           'Diagnóstico: ${querySnapshot.docs.length} OS encontradas para este cliente.',
@@ -73,7 +129,11 @@ class _OrdensServicoDepartamentoPageState
   @override
   void initState() {
     super.initState();
-    _runDetailedDiagnosis();
+    // Diagnóstico só em debug: em produção era um .get() da carteira inteira
+    // (leituras pagas) com PII de todos os clientes no log a cada abertura.
+    if (kDebugMode) {
+      _runDetailedDiagnosis();
+    }
   }
 
   Color _getStatusColor(Map<String, dynamic> osData, String docId) {
@@ -185,13 +245,7 @@ class _OrdensServicoDepartamentoPageState
           padding: const EdgeInsets.symmetric(horizontal: 20.0)
               .copyWith(bottom: 10.0),
           child: StreamBuilder<QuerySnapshot>(
-            stream: _firestore
-                .collection('ordensServico')
-                .where('nomeCliente', isEqualTo: widget.nomeCliente)
-                .where('fazenda', isEqualTo: widget.nomeFazenda)
-                .where('departamentoRelacionado',
-                    isEqualTo: widget.departamento)
-                .snapshots(),
+            stream: _streamOrdens(),
             builder: (context, snapshot) {
               if (snapshot.hasError) {
                 developer.log(
@@ -265,7 +319,11 @@ class _OrdensServicoDepartamentoPageState
                   'Consulta Principal Snapshot: hasData=${snapshot.hasData}, docs.length=${snapshot.data?.docs.length ?? 0}',
                   name: 'OrdensServicoDepartamentoPage');
 
-              if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
+              final ordens = snapshot.hasData
+                  ? _filtrarDocs(snapshot.data!.docs)
+                  : <QueryDocumentSnapshot>[];
+
+              if (ordens.isEmpty) {
                 return Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -286,8 +344,6 @@ class _OrdensServicoDepartamentoPageState
                   ],
                 );
               }
-
-              final ordens = snapshot.data!.docs;
 
               List<Widget> osButtons = ordens.map((doc) {
                 final data = doc.data() as Map<String, dynamic>;
@@ -382,6 +438,7 @@ class _OrdensServicoDepartamentoPageState
                             nomeFazenda: widget.nomeFazenda,
                             tipoServicoOs: tipoServicoDaOs,
                             dataCriacaoOs: dataParaOsDetalhesPage,
+                            modoAcesso: widget.acesso.modoAcesso,
                           ),
                         ),
                       );

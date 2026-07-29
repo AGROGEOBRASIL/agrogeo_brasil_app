@@ -1,5 +1,6 @@
 // Removido import não utilizado: import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:firebase_auth/firebase_auth.dart';
 import 'dart:convert';
 import 'firebase_storage_viewer_utils.dart';
 import 'dart:developer' as developer;
@@ -33,12 +34,20 @@ class FirebaseStorageListService {
       final url =
           'https://firebasestorage.googleapis.com/v0/b/$_bucketName/o?prefix=${Uri.encodeComponent(path)}&delimiter=/';
 
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) {
+        throw Exception('Usuário não autenticado para listar arquivos do Storage.');
+      }
+
+      // Força token atualizado. Sem este Authorization, a API REST lista como
+      // usuário anônimo e as regras do Storage podem negar acesso após o login.
+      final token = await user.getIdToken(true);
+
       // Adiciona cabeçalhos necessários
       final headers = {
         'Origin': 'https://preview.flutlab.io',
         'X-Firebase-Storage-Version': 'webv2',
-        // Se você tiver token de autenticação, adicione aqui
-        // 'Authorization': 'Firebase $token',
+        'Authorization': 'Bearer $token',
       };
 
       final response = await http.get(Uri.parse(url), headers: headers);

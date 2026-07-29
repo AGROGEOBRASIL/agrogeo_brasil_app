@@ -1,14 +1,30 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:mask_text_input_formatter/mask_text_input_formatter.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-// Importe suas páginas reais e o novo serviço
-import 'painel_page.dart'; // Exemplo, substitua pelo nome real da sua página de painel
-import '../services/firebase_import_service.dart'; // Novo serviço de importação
+// Página de destino após criar o acesso.
+import 'painel_page.dart';
+import 'cadastro_page.dart';
 
+// ============================================================================
+// PrimeiroAcessoPage — "Primeiro acesso" (criação de login do cliente)
+// ----------------------------------------------------------------------------
+// NÃO lê nem escreve `clientes` diretamente (a regra definitiva bloqueia isso
+// para quem não está logado). Todo o trabalho é feito no servidor pela Cloud
+// Function `criarAcessoCliente` (Admin SDK), na região southamerica-east1:
+//
+//   app  --( cpf, emailContato, senha )-->  criarAcessoCliente
+//        <--------- { ok, nome } -----------
+//   app  --( login {cpf}@agrogeo.app + senha )-->  entra no painel
+//
+// A função:
+//   - exige que o CPF já exista como cliente (cadastrado pela staff);
+//   - se o cliente já tiver login -> erro "already-exists";
+//   - senão cria a conta {cpf}@agrogeo.app e grava authUid/email/emailContato.
+// ============================================================================
 class PrimeiroAcessoPage extends StatefulWidget {
   const PrimeiroAcessoPage({super.key});
 
@@ -26,9 +42,10 @@ class _PrimeiroAcessoPageState extends State<PrimeiroAcessoPage> {
   bool _isLoading = false;
 
   final FirebaseAuth _auth = FirebaseAuth.instance;
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-  final FirebaseImportService _importService =
-      FirebaseImportService(); // Instância do serviço de importação
+
+  // Mesma região das outras callables do projeto.
+  final FirebaseFunctions _functions =
+      FirebaseFunctions.instanceFor(region: 'southamerica-east1');
 
   final _cpfMaskFormatter = MaskTextInputFormatter(
     mask: '###.###.###-##',
@@ -48,40 +65,6 @@ class _PrimeiroAcessoPageState extends State<PrimeiroAcessoPage> {
     return _cpfMaskFormatter.getUnmaskedText();
   }
 
-  // Verifica se o cliente (CPF não mascarado) existe no Firestore do APP ATUAL (agrogeo-brasil-app)
-  // usando o campo 'cpfCnpj'. Retorna dados do cliente se existir, ou null.
-  Future<Map<String, dynamic>?> _checkIfClientExistsInApp(
-      String unmaskedCpf) async {
-    // Verificando cliente no APP ATUAL com CPF (sem máscara)
-    if (unmaskedCpf.isEmpty) {
-      // CPF sem máscara está vazio
-      return null;
-    }
-    try {
-      final querySnapshot = await _firestore
-          .collection('clientes')
-          .where('cpfCnpj', isEqualTo: unmaskedCpf)
-          .limit(1)
-          .get();
-
-      if (querySnapshot.docs.isNotEmpty) {
-        final clientDoc = querySnapshot.docs.first;
-        // Cliente encontrado no App Atual
-        return {
-          'docId': clientDoc.id,
-          'nome': clientDoc.data()['nome'] as String? ?? 'Cliente',
-          'authUid': clientDoc.data()['authUid'] as String?,
-          // Adicione outros campos se necessário para o fluxo original
-        };
-      }
-      // Nenhum cliente encontrado com o CPF no campo 'cpfCnpj'
-      return null; // Cliente NÃO existe no app atual
-    } catch (e) {
-      // Erro ao verificar cliente
-      return null;
-    }
-  }
-
   Future<void> _register() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
 
@@ -90,129 +73,81 @@ class _PrimeiroAcessoPageState extends State<PrimeiroAcessoPage> {
     });
 
     final unmaskedCpf = _getUnmaskedCpf();
-    final emailForm =
-        _emailController.text.trim(); // Email de contato do formulário
+    final emailContato = _emailController.text.trim(); // e-mail real (contato)
     final password = _passwordController.text;
-
-    // Iniciando processo para CPF (sem máscara)
+    // E-mail de LOGIN sempre determinístico ({cpf}@agrogeo.app).
+    final loginEmail = '$unmaskedCpf@agrogeo.app';
 
     try {
-      // Passo 1: Verificar se o cliente JÁ EXISTE no Firestore do app atual (agrogeo-brasil-app)
-      final clientDataInApp = await _checkIfClientExistsInApp(unmaskedCpf);
+      // 1) Servidor cria/vincula o acesso (valida CPF, cria conta, grava doc).
+      final callable = _functions.httpsCallable('criarAcessoCliente');
+      final result = await callable.call<Map<String, dynamic>>({
+        'cpf': unmaskedCpf,
+        'emailContato': emailContato,
+        'senha': password,
+      });
 
-      if (clientDataInApp != null) {
-        // Cliente JÁ EXISTE no Firestore do app atual.
-        // Não deve importar. Segue fluxo original de tentativa de criação de Auth com o email do FORMULÁRIO.
-        // Cliente encontrado no Firestore do app atual. Prosseguindo com criação/vinculação de Auth
+      final data = Map<String, dynamic>.from(result.data);
+      final clientName = (data['nome'] as String?)?.trim() ?? 'Cliente';
 
-        final clientDocId = clientDataInApp['docId'] as String;
-        final clientName = clientDataInApp['nome'] as String;
+      // 2) Já com a conta criada no servidor, autentica no app.
+      await _auth.signInWithEmailAndPassword(
+        email: loginEmail,
+        password: password,
+      );
 
-        // Tentar criar usuário no Firebase Auth com o email do formulário
-        UserCredential userCredential =
-            await _auth.createUserWithEmailAndPassword(
-          email: emailForm, // Email do formulário
-          password: password,
+      // 3) Guarda dados locais úteis para o painel.
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('clienteNome', clientName);
+      final uid = _auth.currentUser?.uid;
+      if (uid != null) {
+        await prefs.setString('clienteDocId', uid);
+      }
+
+      // 4) Entra no painel.
+      if (mounted) {
+        Navigator.pushAndRemoveUntil(
+          context,
+          MaterialPageRoute(builder: (context) => const PainelPage()),
+          (Route<dynamic> route) => false,
         );
-        // Usuário Auth criado/logado para email do formulário
-
-        // Atualizar documento do cliente com o UID do Auth e o email do formulário
-        await _firestore.collection('clientes').doc(clientDocId).update({
-          'authUid': userCredential.user?.uid,
-          'email':
-              emailForm, // Atualiza/define o email de contato no Firestore do app
-        });
-        // Documento do cliente (existente no app) atualizado com Auth UID e email do formulário
-
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString('clienteDocId', clientDocId);
-        await prefs.setString('clienteNome', clientName);
-        // Dados salvos localmente
-
-        if (mounted) {
-          Navigator.pushAndRemoveUntil(
-            context,
-            MaterialPageRoute(
-                builder: (context) =>
-                    const PainelPage()), // Substitua por sua PainelPage real
-            (Route<dynamic> route) => false,
-          );
-        }
-      } else {
-        // Cliente NÃO EXISTE no Firestore do app atual.
-        // TENTAR IMPORTAÇÃO DO painel-agrogeo.
-        // Cliente NÃO encontrado no Firestore do app atual. Tentando importação do painel-agrogeo
-
-        // Passo 2: Buscar dados do cliente no painel-agrogeo (usando o serviço)
-        final dadosClientePainel =
-            await _importService.buscarDadosClientePainelAgrogeo(unmaskedCpf);
-
-        if (dadosClientePainel != null) {
-          // Cliente ENCONTRADO no painel-agrogeo. Proceder com a importação.
-          // Cliente encontrado no painel-agrogeo. Tentando importar cliente para o app atual
-
-          UserCredential? importedUserCredential =
-              await _importService.importarClienteParaAppAtual(
-            unmaskedCpf, // CPF sem máscara, para gerar CPF@agrogeo.app
-            dadosClientePainel, // Dados do cliente vindos do painel
-            password, // Senha do formulário
-          );
-
-          if (importedUserCredential != null &&
-              importedUserCredential.user != null) {
-            // Importação bem-sucedida
-
-            final clientDocIdInApp = importedUserCredential
-                .user!.uid; // UID do Auth é o docId no app
-            final clientName =
-                dadosClientePainel['nome'] as String? ?? 'Cliente Importado';
-            // O email do formulário (_emailController.text) pode ser salvo como um email de contato adicional se desejado.
-            // O FirebaseImportService já salva os dados do painel. Se 'email_contato' for um campo importante,
-            // e o do formulário for mais recente, pode-se atualizar o doc após a importação.
-            // Por ora, mantemos a cópia dos dados do painel + UID, email_login (CPF@agrogeo.app), cpfCnpj.
-            // Ex: Se quiser salvar o email do formulário como contato principal:
-            // await _firestore.collection('clientes').doc(clientDocIdInApp).update({'email_contato_principal': emailForm});
-
-            final prefs = await SharedPreferences.getInstance();
-            await prefs.setString('clienteDocId', clientDocIdInApp);
-            await prefs.setString('clienteNome', clientName);
-            // Dados do cliente importado salvos localmente
-
-            if (mounted) {
-              Navigator.pushAndRemoveUntil(
-                context,
-                MaterialPageRoute(
-                    builder: (context) =>
-                        const PainelPage()), // Substitua por sua PainelPage real
-                (Route<dynamic> route) => false,
-              );
-            }
-          } else {
-            // Falha ao importar cliente do painel para o app atual
-            _showErrorSnackbar(
-                "Não foi possível importar seus dados. Verifique os dados ou contate o suporte.");
-          }
-        } else {
-          // Cliente NÃO encontrado no painel-agrogeo
-          _showContactSupportDialog(); // Mostrar diálogo de contato original
-        }
+      }
+    } on FirebaseFunctionsException catch (e) {
+      // Erros vindos da Cloud Function (mensagens explícitas para o usuário).
+      switch (e.code) {
+        case 'not-found':
+          // CPF não vinculado a nenhum cliente AGROGEO -> oferece contato.
+          _showContactSupportDialog();
+          break;
+        case 'already-exists':
+          _showErrorSnackbar(
+              'Este CPF já possui acesso. Faça login ou use "Esqueci minha senha".');
+          break;
+        case 'invalid-argument':
+          _showErrorSnackbar(e.message ??
+              'Dados inválidos. Confira o CPF, o e-mail e a senha (mín. 6 caracteres).');
+          break;
+        default:
+          _showErrorSnackbar(
+              'Não foi possível criar seu acesso agora. Tente novamente.');
       }
     } on FirebaseAuthException catch (e) {
+      // A criação no servidor deu certo, mas o login logo em seguida falhou.
       String message;
-      if (e.code == 'weak-password') {
-        message = 'A senha fornecida é muito fraca.';
-      } else if (e.code == 'email-already-in-use') {
+      if (e.code == 'wrong-password' || e.code == 'invalid-credential') {
         message =
-            'Este CPF ou email já possui um acesso. Tente fazer login ou recuperar sua senha.';
+            'Acesso criado, mas houve um problema ao entrar. Use a tela de login com seu CPF e senha.';
+      } else if (e.code == 'user-not-found') {
+        message =
+            'Acesso criado, mas não foi possível entrar automaticamente. Tente pela tela de login.';
       } else if (e.code == 'invalid-email') {
-        message = 'O formato do email fornecido é inválido.';
+        message = 'CPF inválido para login.';
       } else {
-        message = 'Ocorreu um erro durante o cadastro/importação.';
-        // FirebaseAuthException: ${e.code} - ${e.message}
+        message =
+            'Acesso criado, mas houve um problema ao entrar. Tente pela tela de login.';
       }
       _showErrorSnackbar(message);
     } catch (e) {
-      // Erro inesperado
       _showErrorSnackbar('Ocorreu um erro inesperado. Tente novamente.');
     } finally {
       if (mounted) {
@@ -234,15 +169,21 @@ class _PrimeiroAcessoPageState extends State<PrimeiroAcessoPage> {
     }
   }
 
+  // CPF sem cadastro de CLIENTE: esta tela é só para quem a AGROGEO já
+  // cadastrou no painel. Quem não é cliente é direcionado ao AUTOCADASTRO
+  // (CadastroPage) — conta grátis com Mapas de Campo, sem aprovação.
   void _showContactSupportDialog() {
     if (!mounted) return;
     showDialog(
       context: context,
       barrierDismissible: false,
       builder: (context) => AlertDialog(
-        title: const Text('Cadastro incompleto'),
+        title: const Text('CPF não é de cliente'),
         content: const Text(
-            'Seu CPF ainda não está vinculado a nenhum cliente AGROGEO BRASIL.\n\nClique no botão abaixo para entrar em contato conosco.'), // Atualizado para AGROGEO BRASIL
+            'Este CPF ainda não está vinculado a nenhum cliente AGROGEO '
+            'BRASIL — esta tela é o primeiro acesso de quem já é cliente.\n\n'
+            'Você pode criar uma conta gratuita agora mesmo e usar os Mapas '
+            'de Campo (GPS offline), ou falar com a gente.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(),
@@ -251,8 +192,7 @@ class _PrimeiroAcessoPageState extends State<PrimeiroAcessoPage> {
           TextButton(
             onPressed: () async {
               Navigator.of(context).pop();
-              final Uri whatsappUri = Uri.parse(
-                  'https://wa.me/5593984144452'); // Substitua pelo número correto se necessário
+              final Uri whatsappUri = Uri.parse('https://wa.me/5593984144452');
               if (await canLaunchUrl(whatsappUri)) {
                 await launchUrl(whatsappUri,
                     mode: LaunchMode.externalApplication);
@@ -260,8 +200,21 @@ class _PrimeiroAcessoPageState extends State<PrimeiroAcessoPage> {
                 _showErrorSnackbar('Não foi possível abrir o WhatsApp.');
               }
             },
-            child: const Text(
-                'Falar com AGROGEO BRASIL'), // Atualizado para AGROGEO BRASIL
+            child: const Text('Falar com a AGROGEO'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF4CAF50),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () {
+              Navigator.of(context).pop();
+              Navigator.pushReplacement(
+                context,
+                MaterialPageRoute(builder: (context) => const CadastroPage()),
+              );
+            },
+            child: const Text('Criar conta grátis'),
           ),
         ],
       ),
@@ -277,7 +230,9 @@ class _PrimeiroAcessoPageState extends State<PrimeiroAcessoPage> {
     return Scaffold(
       backgroundColor: backgroundColor,
       appBar: AppBar(
-        title: const Text('Primeiro Acesso / Cadastro'),
+        // "Cadastro" no título confundia: quem não é cliente vinha parar aqui
+        // em vez de "Criar conta". Esta tela é SÓ do cliente já cadastrado.
+        title: const Text('Primeiro acesso do cliente'),
         backgroundColor: primaryColor,
         foregroundColor: Colors.white,
       ),
@@ -314,10 +269,9 @@ class _PrimeiroAcessoPageState extends State<PrimeiroAcessoPage> {
                       if (value == null || value.isEmpty) {
                         return 'Por favor, informe seu CPF.';
                       }
-                      // A máscara já garante o formato, mas a validação de tamanho é boa.
                       if (_cpfMaskFormatter.getUnmaskedText().length != 11 &&
                           value.isNotEmpty) {
-                        return 'CPF inválido.'; // Verifica se o CPF não mascarado tem 11 dígitos
+                        return 'CPF inválido.';
                       }
                       return null;
                     },

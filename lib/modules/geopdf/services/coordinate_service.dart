@@ -1,9 +1,13 @@
 // lib/modules/geopdf/services/coordinate_service.dart
 //
 // Conversão de coordenadas para o módulo GeoPDF:
-//  - GeoAffine: transformação afim entre o espaço normalizado da página (u,v)
-//    e o espaço geográfico (lon, lat), ajustada por mínimos quadrados a partir
-//    dos pontos de controle GPTS/LPTS. Suporta mapas rotacionados.
+//  - GeoAffine: transformação afim entre o espaço normalizado do VIEWPORT
+//    (u,v) e o espaço geográfico (lon, lat), ajustada por mínimos quadrados a
+//    partir dos pontos de controle GPTS/LPTS. Suporta mapas rotacionados.
+//  - GeoPdfPageMapper: compõe a afim com o /BBox do viewport e o MediaBox da
+//    página, convertendo lon/lat <-> fração da PÁGINA inteira — necessário
+//    quando o mapa georreferenciado cobre só parte da página (cabeçalho/
+//    margens/rodapé, como nos GeoPDFs do painel AGROGEO).
 //  - toUtmSirgas2000: projeta WGS84 lat/lon para UTM SIRGAS 2000, detectando a
 //    zona automaticamente (proj4dart).
 //
@@ -29,8 +33,9 @@ class GeoAffine {
   /// gpts = [lat, lon]; lpts = [u, v].
   factory GeoAffine.fromRegistration(GeoRegistration reg) {
     final n = reg.gpts.length;
-    if (n < 2 || n != reg.lpts.length) {
-      throw ArgumentError('Pontos de controle insuficientes para a afim.');
+    if (n < 3 || n != reg.lpts.length) {
+      throw ArgumentError(
+          'Pontos de controle insuficientes para a afim (mínimo 3; recebidos $n).');
     }
 
     // Monta M^T*M (3x3) e M^T*y para lon e lat (mesma matriz de design).
@@ -131,6 +136,77 @@ class GeoAffine {
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
         m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
       ];
+}
+
+/// Converte lon/lat <-> fração [0..1] da PÁGINA do PDF (origem inf-esquerda),
+/// respeitando o /BBox do viewport georreferenciado.
+///
+/// O LPTS (e portanto a GeoAffine) é normalizado na BBox do VIEWPORT, mas o
+/// raster exibido no app cobre a página inteira (MediaBox). Nos GeoPDFs do
+/// QGIS viewport == página e as duas frações coincidem; nos GeoPDFs do painel
+/// (cabeçalho + margens + rodapé) NÃO coincidem — plotar u,v direto sobre o
+/// raster desloca o GPS em até ~10% do mapa. Esta classe faz a ponte correta.
+class GeoPdfPageMapper {
+  final GeoAffine affine;
+
+  // Página (MediaBox) e viewport (/BBox), em unidades de página (pts).
+  final double _pageX0, _pageY0, _pageW, _pageH;
+  final double _vpX0, _vpY0, _vpW, _vpH;
+
+  GeoPdfPageMapper._(
+    this.affine,
+    this._pageX0,
+    this._pageY0,
+    this._pageW,
+    this._pageH,
+    this._vpX0,
+    this._vpY0,
+    this._vpW,
+    this._vpH,
+  );
+
+  factory GeoPdfPageMapper.fromRegistration(GeoRegistration reg) {
+    final affine = GeoAffine.fromRegistration(reg);
+    final mb = reg.mediaBox;
+    final vp = reg.viewportBBox;
+    final pageW = mb[2] - mb[0];
+    final pageH = mb[3] - mb[1];
+    final vpW = vp[2] - vp[0];
+    final vpH = vp[3] - vp[1];
+    if (pageW <= 0 || pageH <= 0 || vpW <= 0 || vpH <= 0) {
+      throw ArgumentError(
+          'MediaBox/BBox degenerados (página $mb, viewport $vp).');
+    }
+    return GeoPdfPageMapper._(
+        affine, mb[0], mb[1], pageW, pageH, vp[0], vp[1], vpW, vpH);
+  }
+
+  /// (u,v) normalizado do viewport -> fração [fx, fy] da página inteira.
+  List<double> uvToPageFraction(double u, double v) => [
+        (_vpX0 + u * _vpW - _pageX0) / _pageW,
+        (_vpY0 + v * _vpH - _pageY0) / _pageH,
+      ];
+
+  /// Fração [fx, fy] da página inteira -> (u,v) normalizado do viewport.
+  List<double> pageFractionToUv(double fx, double fy) => [
+        (_pageX0 + fx * _pageW - _vpX0) / _vpW,
+        (_pageY0 + fy * _pageH - _vpY0) / _vpH,
+      ];
+
+  /// [lon, lat] graus -> (u,v) do viewport (p/ testar se está dentro do mapa).
+  List<double> toUV(double lon, double lat) => affine.toUV(lon, lat);
+
+  /// [lon, lat] graus -> fração [fx, fy] da página.
+  List<double> lonLatToPageFraction(double lon, double lat) {
+    final uv = affine.toUV(lon, lat);
+    return uvToPageFraction(uv[0], uv[1]);
+  }
+
+  /// Fração [fx, fy] da página -> [lon, lat] graus.
+  List<double> pageFractionToLonLat(double fx, double fy) {
+    final uv = pageFractionToUv(fx, fy);
+    return affine.toLonLat(uv[0], uv[1]);
+  }
 }
 
 /// Coordenada UTM resultante de uma projeção.

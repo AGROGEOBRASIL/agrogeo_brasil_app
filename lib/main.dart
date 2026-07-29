@@ -1,5 +1,6 @@
 // lib/main.dart
 
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -74,6 +75,7 @@ class AgroGeoApp extends StatefulWidget {
 class _AgroGeoAppState extends State<AgroGeoApp> {
   final NotificationService _notificationService = NotificationService();
   final FCMService _fcmService = FCMService();
+  StreamSubscription<User?>? _authSubscription;
 
   @override
   void initState() {
@@ -139,12 +141,15 @@ class _AgroGeoAppState extends State<AgroGeoApp> {
       // Inicializar Notification Service (para monitorar mensagens)
       final user = FirebaseAuth.instance.currentUser;
       if (user != null) {
+        await user.getIdToken(true);
         await _notificationService.initialize();
         debugPrint('Serviços de notificação inicializados com sucesso');
       } else {
-        // Se não houver usuário, configurar listener para quando fizer login
-        FirebaseAuth.instance.authStateChanges().listen((user) async {
+        // Se não houver usuário, aguarda o token ficar disponível após o login.
+        _authSubscription?.cancel();
+        _authSubscription = FirebaseAuth.instance.idTokenChanges().listen((user) async {
           if (user != null && mounted) {
+            await user.getIdToken(true);
             await _notificationService.initialize();
             debugPrint('Serviços de notificação inicializados após login');
           }
@@ -206,6 +211,7 @@ class _AgroGeoAppState extends State<AgroGeoApp> {
 
   @override
   void dispose() {
+    _authSubscription?.cancel();
     _notificationService.dispose();
     super.dispose();
   }
@@ -281,44 +287,133 @@ class _AgroGeoAppState extends State<AgroGeoApp> {
   }
 }
 
-class AuthWrapper extends StatelessWidget {
+class AuthWrapper extends StatefulWidget {
   const AuthWrapper({super.key});
+
+  @override
+  State<AuthWrapper> createState() => _AuthWrapperState();
+}
+
+class _AuthWrapperState extends State<AuthWrapper> {
+  String? _ultimoUidPreparado;
+  Future<void>? _prepararSessaoFuture;
+
+  Future<void> _prepararSessao(User user) {
+    if (_ultimoUidPreparado == user.uid && _prepararSessaoFuture != null) {
+      return _prepararSessaoFuture!;
+    }
+
+    _ultimoUidPreparado = user.uid;
+    _prepararSessaoFuture = () async {
+      // Força atualização do token logo após o login.
+      // Isso evita abrir o Painel antes das permissões/claims estarem disponíveis
+      // para Firestore, Storage e serviços que dependem do usuário autenticado.
+      await user.reload();
+      final usuarioAtual = FirebaseAuth.instance.currentUser;
+      if (usuarioAtual == null) return;
+      await usuarioAtual.getIdToken(true);
+      await usuarioAtual.getIdTokenResult(true);
+    }();
+
+    return _prepararSessaoFuture!;
+  }
+
+  Widget _loadingAuth() {
+    return const Scaffold(
+      body: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            CircularProgressIndicator(
+              valueColor: AlwaysStoppedAnimation<Color>(Colors.green),
+            ),
+            SizedBox(height: 20),
+            Text(
+              'Carregando seus dados...',
+              style: TextStyle(
+                fontSize: 16,
+                color: Colors.grey,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<User?>(
-      stream: FirebaseAuth.instance.authStateChanges(),
+      // idTokenChanges é melhor que authStateChanges aqui, porque também reage
+      // quando o token/claims do Firebase é atualizado.
+      stream: FirebaseAuth.instance.idTokenChanges(),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Scaffold(
-            body: Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  CircularProgressIndicator(
-                    valueColor: AlwaysStoppedAnimation<Color>(Colors.green),
-                  ),
-                  SizedBox(height: 20),
-                  Text(
-                    'Carregando...',
-                    style: TextStyle(
-                      fontSize: 16,
-                      color: Colors.grey,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
+          return _loadingAuth();
         }
 
-        if (snapshot.hasData) {
-          // Usuário está logado
-          return const PainelPage();
-        } else {
-          // Usuário não está logado
+        final user = snapshot.data;
+        if (user == null) {
+          _ultimoUidPreparado = null;
+          _prepararSessaoFuture = null;
           return const LoginPage();
         }
+
+        return FutureBuilder<void>(
+          future: _prepararSessao(user),
+          builder: (context, preparacaoSnapshot) {
+            if (preparacaoSnapshot.connectionState != ConnectionState.done) {
+              return _loadingAuth();
+            }
+
+            if (preparacaoSnapshot.hasError) {
+              return Scaffold(
+                body: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(
+                          Icons.error_outline,
+                          color: Colors.red,
+                          size: 54,
+                        ),
+                        const SizedBox(height: 16),
+                        const Text(
+                          'Não foi possível preparar sua sessão.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '${preparacaoSnapshot.error}',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.black54),
+                        ),
+                        const SizedBox(height: 20),
+                        ElevatedButton(
+                          onPressed: () {
+                            setState(() {
+                              _prepararSessaoFuture = null;
+                              _ultimoUidPreparado = null;
+                            });
+                          },
+                          child: const Text('Tentar novamente'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
+
+            return const PainelPage();
+          },
+        );
       },
     );
   }

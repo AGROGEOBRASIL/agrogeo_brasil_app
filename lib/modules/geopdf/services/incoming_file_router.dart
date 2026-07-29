@@ -127,7 +127,8 @@ class IncomingFileRouter {
       _openMap(map);
       _snack(map.isGeoreferenced
           ? 'Mapa importado: ${map.title}'
-          : 'Importado, mas sem georreferenciamento: ${map.title}');
+          : 'Importado sem georreferenciamento — '
+              '${map.georefError ?? 'ISO32000 ausente'}');
     } else if (!result.cancelled) {
       _snack('Erro ao importar o PDF: ${result.error}');
     }

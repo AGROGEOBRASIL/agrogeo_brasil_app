@@ -2,20 +2,30 @@
 import 'package:flutter/material.dart';
 import 'ordens_servico_departamento_page.dart';
 import 'situacao_fazenda_page.dart';
-import 'acordos_e_pagamentos.dart'; // NOVO IMPORT
-import '../modules/geopdf/screens/geopdf_list_page.dart'; // Módulo GeoPDF
+import 'acordos_e_pagamentos.dart';
+import '../modules/geopdf/screens/geopdf_list_page.dart';
+import '../models/acesso_contexto.dart';
 
 class FazendaDepartamentosPage extends StatelessWidget {
   final String nomeCliente;
   final String nomeFazenda;
 
+  // Contexto de acesso (cliente por padrão; gestor quando aberto pela lista
+  // de fazendas vinculadas). Aditivo — não afeta o fluxo do cliente comum.
+  final AcessoContexto acesso;
+
   const FazendaDepartamentosPage({
     super.key,
     required this.nomeCliente,
     required this.nomeFazenda,
+    this.acesso = const AcessoContexto.cliente(),
   });
 
-  // Função para navegar para a lista de OS filtrada
+  static const Color agrogeoGreen = Color(0xFF388E3C);
+  static const Color brasilYellow = Color(0xFFFFD600);
+  static const Color backgroundGradientStart = Color(0xFFFFFFFF);
+  static const Color backgroundGradientEnd = Color(0xFFE8F5E9);
+
   void _navegarParaListaOS(BuildContext context, String departamento) {
     Navigator.push(
       context,
@@ -24,12 +34,12 @@ class FazendaDepartamentosPage extends StatelessWidget {
           nomeCliente: nomeCliente,
           nomeFazenda: nomeFazenda,
           departamento: departamento,
+          acesso: acesso,
         ),
       ),
     );
   }
 
-  // Função para navegar para a tela de Situação da Fazenda
   void _navegarParaSituacaoFazenda(BuildContext context) {
     Navigator.push(
       context,
@@ -37,12 +47,12 @@ class FazendaDepartamentosPage extends StatelessWidget {
         builder: (context) => SituacaoFazendaPage(
           nomeCliente: nomeCliente,
           nomeFazenda: nomeFazenda,
+          acesso: acesso,
         ),
       ),
     );
   }
 
-  // NOVO: Função para navegar para a tela de Acordos e Pagamentos
   void _navegarParaAcordosPagamentos(BuildContext context) {
     Navigator.push(
       context,
@@ -50,12 +60,12 @@ class FazendaDepartamentosPage extends StatelessWidget {
         builder: (context) => AcordosPagamentosPage(
           nomeCliente: nomeCliente,
           nomeFazenda: nomeFazenda,
+          acesso: acesso,
         ),
       ),
     );
   }
 
-  // Módulo GeoPDF: navega para a lista de mapas de campo importados.
   void _navegarParaMapasDeCampo(BuildContext context) {
     Navigator.push(
       context,
@@ -67,36 +77,45 @@ class FazendaDepartamentosPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Cores baseadas na imagem
-    const Color agrogeoGreen = Color(0xFF388E3C); // Verde escuro
-    const Color brasilYellow = Color(0xFFFFD600); // Amarelo
-    const Color backgroundGradientStart = Color(0xFFFFFFFF); // Branco (topo)
-    const Color backgroundGradientEnd =
-        Color(0xFFE8F5E9); // Verde muito claro (base)
+    final media = MediaQuery.of(context);
+    final bool telaBaixa = media.size.height < 720;
+    final bool telaMuitoBaixa = media.size.height < 620;
+
+    final double horizontalPadding = media.size.width < 360 ? 14 : 20;
+    final double tituloFazendaFonte = telaMuitoBaixa ? 20 : (telaBaixa ? 23 : 28);
+    final double espacamentoTitulo = telaMuitoBaixa ? 14 : (telaBaixa ? 22 : 36);
+    final double espacamentoBotoes = telaMuitoBaixa ? 10 : (telaBaixa ? 12 : 18);
+    final double botaoVerticalPadding = telaMuitoBaixa ? 10 : (telaBaixa ? 13 : 18);
+    final double botaoFonte = telaMuitoBaixa ? 15 : (telaBaixa ? 16 : 18);
+    final double iconeTamanho = telaMuitoBaixa ? 22 : (telaBaixa ? 24 : 28);
 
     return Scaffold(
       appBar: AppBar(
-        backgroundColor:
-            Colors.transparent, // Fundo transparente para o gradiente
+        backgroundColor: Colors.transparent,
         elevation: 0,
         title: RichText(
           textAlign: TextAlign.center,
           text: const TextSpan(
             style: TextStyle(
-                fontSize: 24, fontWeight: FontWeight.bold, height: 1.1),
+              fontSize: 24,
+              fontWeight: FontWeight.bold,
+              height: 1.1,
+            ),
             children: [
               TextSpan(
-                  text: 'AGROGEO\n', style: TextStyle(color: agrogeoGreen)),
-              TextSpan(text: 'BRASIL', style: TextStyle(color: brasilYellow)),
+                text: 'AGROGEO\n',
+                style: TextStyle(color: agrogeoGreen),
+              ),
+              TextSpan(
+                text: 'BRASIL',
+                style: TextStyle(color: brasilYellow),
+              ),
             ],
           ),
         ),
         centerTitle: true,
-        iconTheme:
-            const IconThemeData(color: agrogeoGreen), // Cor do botão voltar
+        iconTheme: const IconThemeData(color: agrogeoGreen),
       ),
-      extendBodyBehindAppBar:
-          true, // Permite que o gradiente fique atrás da AppBar
       body: Container(
         width: double.infinity,
         height: double.infinity,
@@ -105,124 +124,146 @@ class FazendaDepartamentosPage extends StatelessWidget {
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
             colors: [backgroundGradientStart, backgroundGradientEnd],
-            stops: [0.0, 0.7], // Ajuste para o gradiente
+            stops: [0.0, 0.7],
           ),
         ),
         child: SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20.0),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment
-                  .center, // Centraliza os botões verticalmente
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const SizedBox(height: 20), // Espaço após AppBar
-                Text(
-                  nomeFazenda, // Nome da fazenda recebido
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 28,
-                    fontWeight: FontWeight.bold,
-                    color: agrogeoGreen,
+          top: false,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              return SingleChildScrollView(
+                physics: const BouncingScrollPhysics(),
+                padding: EdgeInsets.fromLTRB(
+                  horizontalPadding,
+                  12,
+                  horizontalPadding,
+                  24 + media.padding.bottom,
+                ),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.start,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        nomeFazenda,
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: tituloFazendaFonte,
+                          fontWeight: FontWeight.bold,
+                          color: agrogeoGreen,
+                          height: 1.1,
+                        ),
+                      ),
+                      SizedBox(height: espacamentoTitulo),
+                      _buildDepartmentButton(
+                        icon: Icons.eco,
+                        text: 'Ambiental',
+                        verticalPadding: botaoVerticalPadding,
+                        fontSize: botaoFonte,
+                        iconSize: iconeTamanho,
+                        onPressed: () => _navegarParaListaOS(context, 'Ambiental'),
+                      ),
+                      SizedBox(height: espacamentoBotoes),
+                      _buildDepartmentButton(
+                        icon: Icons.warning_amber_rounded,
+                        text: 'Fundiário',
+                        verticalPadding: botaoVerticalPadding,
+                        fontSize: botaoFonte,
+                        iconSize: iconeTamanho,
+                        onPressed: () => _navegarParaListaOS(context, 'Fundiário'),
+                      ),
+                      SizedBox(height: espacamentoBotoes),
+                      _buildDepartmentButton(
+                        icon: Icons.assignment,
+                        text: 'Fiscal e Jurídico',
+                        verticalPadding: botaoVerticalPadding,
+                        fontSize: botaoFonte,
+                        iconSize: iconeTamanho,
+                        onPressed: () => _navegarParaListaOS(context, 'Fiscal e Jurídico'),
+                      ),
+                      SizedBox(height: espacamentoBotoes),
+                      _buildDepartmentButton(
+                        icon: Icons.account_balance,
+                        text: 'Bancos',
+                        verticalPadding: botaoVerticalPadding,
+                        fontSize: botaoFonte,
+                        iconSize: iconeTamanho,
+                        onPressed: () => _navegarParaListaOS(context, 'Bancos'),
+                      ),
+                      SizedBox(height: espacamentoBotoes),
+                      _buildDepartmentButton(
+                        icon: Icons.verified,
+                        text: 'Situação da $nomeFazenda',
+                        verticalPadding: botaoVerticalPadding,
+                        fontSize: botaoFonte,
+                        iconSize: iconeTamanho,
+                        onPressed: () => _navegarParaSituacaoFazenda(context),
+                      ),
+                      SizedBox(height: espacamentoBotoes),
+                      _buildDepartmentButton(
+                        icon: Icons.payments,
+                        text: 'Acordos e Pagamentos',
+                        verticalPadding: botaoVerticalPadding,
+                        fontSize: botaoFonte,
+                        iconSize: iconeTamanho,
+                        onPressed: () => _navegarParaAcordosPagamentos(context),
+                      ),
+                      SizedBox(height: espacamentoBotoes),
+                      _buildDepartmentButton(
+                        icon: Icons.map,
+                        text: 'Mapas de Campo',
+                        verticalPadding: botaoVerticalPadding,
+                        fontSize: botaoFonte,
+                        iconSize: iconeTamanho,
+                        onPressed: () => _navegarParaMapasDeCampo(context),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 40), // Espaço antes dos botões
-
-                // Botão Ambiental
-                _buildDepartmentButton(
-                  context,
-                  icon: Icons.eco, // Ícone de folha
-                  text: 'Ambiental',
-                  onPressed: () => _navegarParaListaOS(context, 'Ambiental'),
-                ),
-                const SizedBox(height: 20),
-
-                // Botão Fundiário
-                _buildDepartmentButton(
-                  context,
-                  icon: Icons.warning_amber_rounded, // Ícone de aviso
-                  text: 'Fundiário',
-                  onPressed: () => _navegarParaListaOS(context, 'Fundiário'),
-                ),
-                const SizedBox(height: 20),
-
-                // Botão Fiscal e Jurídico
-                _buildDepartmentButton(
-                  context,
-                  icon: Icons.assignment, // Ícone de documento/ITR
-                  text: 'Fiscal e Jurídico',
-                  onPressed: () =>
-                      _navegarParaListaOS(context, 'Fiscal e Jurídico'),
-                ),
-                const SizedBox(height: 20),
-
-                // Botão Bancos
-                _buildDepartmentButton(
-                  context,
-                  icon: Icons.account_balance, // Ícone de banco
-                  text: 'Bancos',
-                  onPressed: () => _navegarParaListaOS(context, 'Bancos'),
-                ),
-                const SizedBox(height: 20),
-
-                // Botão Situação da Fazenda
-                _buildDepartmentButton(
-                  context,
-                  icon: Icons.verified, // Ícone de verificação/status
-                  text: 'Situação da $nomeFazenda',
-                  onPressed: () => _navegarParaSituacaoFazenda(context),
-                ),
-                const SizedBox(height: 20),
-
-                // NOVO BOTÃO: Acordos e Pagamentos
-                _buildDepartmentButton(
-                  context,
-                  icon: Icons.payments, // Ícone de pagamentos
-                  text: 'Acordos e Pagamentos',
-                  onPressed: () => _navegarParaAcordosPagamentos(context),
-                ),
-                const SizedBox(height: 20),
-
-                // Módulo GeoPDF: Mapas de Campo (leitor offline)
-                _buildDepartmentButton(
-                  context,
-                  icon: Icons.map, // Ícone de mapa
-                  text: 'Mapas de Campo',
-                  onPressed: () => _navegarParaMapasDeCampo(context),
-                ),
-
-                const Spacer(), // Empurra para baixo se houver espaço
-              ],
-            ),
+              );
+            },
           ),
         ),
       ),
     );
   }
 
-  // Widget auxiliar para criar os botões de departamento
-  Widget _buildDepartmentButton(BuildContext context,
-      {required IconData icon,
-      required String text,
-      required VoidCallback onPressed}) {
-    const Color agrogeoGreen = Color(0xFF388E3C);
+  Widget _buildDepartmentButton({
+    required IconData icon,
+    required String text,
+    required VoidCallback onPressed,
+    required double verticalPadding,
+    required double fontSize,
+    required double iconSize,
+  }) {
     const Color buttonTextColor = Colors.white;
 
     return ElevatedButton.icon(
-      icon: Icon(icon, color: buttonTextColor, size: 28),
+      icon: Icon(icon, color: buttonTextColor, size: iconSize),
       label: Text(
         text,
-        style: const TextStyle(
-            fontSize: 18, fontWeight: FontWeight.bold, color: buttonTextColor),
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          fontSize: fontSize,
+          fontWeight: FontWeight.bold,
+          color: buttonTextColor,
+          height: 1.15,
+        ),
         overflow: TextOverflow.ellipsis,
-        maxLines: 1,
+        maxLines: 2,
       ),
       style: ElevatedButton.styleFrom(
         backgroundColor: agrogeoGreen,
-        padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 16),
+        padding: EdgeInsets.symmetric(
+          vertical: verticalPadding,
+          horizontal: 14,
+        ),
+        minimumSize: const Size.fromHeight(48),
         shape: RoundedRectangleBorder(
-          borderRadius:
-              BorderRadius.circular(12), // Bordas levemente arredondadas
+          borderRadius: BorderRadius.circular(12),
         ),
         elevation: 4,
         shadowColor: Colors.black.withOpacity(0.3),

@@ -1,5 +1,4 @@
 import 'dart:io';
-// Removido import não utilizado: dart:typed_data
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:intl/intl.dart';
@@ -9,6 +8,12 @@ import 'package:file_picker/file_picker.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:dio/dio.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'dart:developer' as developer;
+import 'package:agrogeo_brasil_app_main/screens/pdf_viewer_screen.dart'; // IMPORT PARA VISUALIZAR PDF
 
 class ChatMessage {
   final String id;
@@ -57,6 +62,8 @@ class OsChatScreen extends StatefulWidget {
   final String osTitle;
   final String clienteNome;
   final String nomeFazenda;
+  // 'cliente' (padrão) ou 'gestor' — define senderType/senderName no envio.
+  final String modoAcesso;
 
   const OsChatScreen({
     super.key,
@@ -64,6 +71,7 @@ class OsChatScreen extends StatefulWidget {
     required this.osTitle,
     required this.clienteNome,
     required this.nomeFazenda,
+    this.modoAcesso = 'cliente',
   });
 
   @override
@@ -74,25 +82,50 @@ class _OsChatScreenState extends State<OsChatScreen> {
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final FCMService _fcmService = FCMService();
+  final Dio _dio = Dio();
+
+  // FocusNode para controlar o foco do TextField
+  final FocusNode _focusNode = FocusNode();
 
   // Variáveis para upload de arquivos
   PlatformFile? _selectedFile;
   bool _isUploading = false;
   String _uploadProgress = '';
+  bool _isDownloading = false;
+  String _downloadingFile = '';
+
+  // Nome do gestor (carregado das prefs quando modoAcesso == 'gestor').
+  String? _gestorNome;
+
+  bool get _ehGestor => widget.modoAcesso == 'gestor';
 
   String get _currentUserId {
     return FirebaseAuth.instance.currentUser?.uid ?? "ID_USUARIO_NAO_LOGADO";
   }
 
   String get _currentUserName {
+    if (_ehGestor) {
+      final nome = (_gestorNome ?? '').trim();
+      if (nome.isNotEmpty) return nome;
+      return 'Gestor';
+    }
     return FirebaseAuth.instance.currentUser?.displayName ?? "Usuário App";
   }
 
-  String get _currentUserType => "cliente";
+  String get _currentUserType => _ehGestor ? "gestor" : "cliente";
 
   @override
   void initState() {
     super.initState();
+
+    // Gestor: carrega o nome salvo no login para assinar as mensagens.
+    if (_ehGestor) {
+      SharedPreferences.getInstance().then((prefs) {
+        if (mounted) {
+          setState(() => _gestorNome = prefs.getString('clienteNome'));
+        }
+      });
+    }
 
     // Inicializa FCM
     _fcmService.inicializarNotificacoes();
@@ -106,6 +139,15 @@ class _OsChatScreenState extends State<OsChatScreen> {
     _textController.addListener(() {
       if (mounted) {
         setState(() {});
+      }
+    });
+
+    // Adiciona listener para rolar para baixo quando o teclado abrir
+    _focusNode.addListener(() {
+      if (_focusNode.hasFocus) {
+        Future.delayed(const Duration(milliseconds: 300), () {
+          _scrollToBottom();
+        });
       }
     });
   }
@@ -133,6 +175,7 @@ class _OsChatScreenState extends State<OsChatScreen> {
   void dispose() {
     _textController.dispose();
     _scrollController.dispose();
+    _focusNode.dispose();
     super.dispose();
   }
 
@@ -153,7 +196,6 @@ class _OsChatScreenState extends State<OsChatScreen> {
   Future<void> _marcarMensagensComoLidas() async {
     try {
       // Busca mensagens não lidas enviadas por outros usuários
-      // Removendo a condição where("lida", isEqualTo: false) para evitar erro de índice
       final querySnapshot = await FirebaseFirestore.instance
           .collection("ordensServico")
           .doc(widget.osId)
@@ -187,6 +229,15 @@ class _OsChatScreenState extends State<OsChatScreen> {
     } catch (e) {
       debugPrint("Erro ao marcar mensagens como lidas: $e");
     }
+  }
+
+  // Função para corrigir URLs do Storage
+  String _corrigirUrlStorage(String url) {
+    if (url.contains('painel-agrogeo.appspot.com')) {
+      return url.replaceAll(
+          'painel-agrogeo.appspot.com', 'painel-agrogeo.firebasestorage.app');
+    }
+    return url;
   }
 
   Future<void> _sendMessage(String text) async {
@@ -424,7 +475,26 @@ class _OsChatScreenState extends State<OsChatScreen> {
 
   Future<void> _openFile(String url, String fileName) async {
     try {
-      final Uri uri = Uri.parse(url);
+      // Corrige a URL do Storage
+      String urlCorrigida = _corrigirUrlStorage(url);
+      
+      // Se for PDF, abre no visualizador interno
+      if (fileName.toLowerCase().endsWith('.pdf')) {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (context) => PDFViewerScreen(
+              pdfUrl: urlCorrigida,
+              pdfTitle: fileName,
+              isFromFirebase: true,
+            ),
+          ),
+        );
+        return;
+      }
+      
+      // Para outros arquivos, abre externamente
+      final Uri uri = Uri.parse(urlCorrigida);
       if (await canLaunchUrl(uri)) {
         await launchUrl(uri, mode: LaunchMode.externalApplication);
       } else {
@@ -442,10 +512,157 @@ class _OsChatScreenState extends State<OsChatScreen> {
     }
   }
 
+  Future<void> _downloadFile(String url, String fileName) async {
+    // Corrige a URL do Storage antes de baixar
+    String urlCorrigida = _corrigirUrlStorage(url);
+
+    if (urlCorrigida.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('URL do arquivo inválida para download.')));
+      }
+      return;
+    }
+
+    if (mounted) {
+      setState(() {
+        _isDownloading = true;
+        _downloadingFile = fileName;
+      });
+    }
+
+    try {
+      // Obter diretório de downloads
+      Directory? dir;
+      
+      if (Platform.isAndroid) {
+        // Primeiro tenta acessar a pasta Downloads pública
+        final downloadsDir = Directory('/storage/emulated/0/Download');
+        if (await downloadsDir.exists()) {
+          dir = downloadsDir;
+        } else {
+          // Se não conseguir, usa o diretório externo do app
+          dir = await getExternalStorageDirectory();
+          if (dir != null) {
+            // Navega até a pasta Downloads do dispositivo
+            String newPath = "";
+            List<String> paths = dir.path.split("/");
+            for (int x = 1; x < paths.length; x++) {
+              String folder = paths[x];
+              if (folder != "Android") {
+                newPath += "/" + folder;
+              } else {
+                break;
+              }
+            }
+            newPath = newPath + "/Download";
+            dir = Directory(newPath);
+            
+            // Cria a pasta se não existir
+            if (!await dir.exists()) {
+              await dir.create(recursive: true);
+            }
+          }
+        }
+      } else if (Platform.isIOS) {
+        dir = await getApplicationDocumentsDirectory();
+      }
+
+      if (dir == null) {
+        throw Exception('Não foi possível obter o diretório de download');
+      }
+
+      // Nome do arquivo limpo para evitar problemas
+      String nomeArquivoLimpo = fileName.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
+      String savePath = "${dir.path}/$nomeArquivoLimpo";
+      
+      developer.log('Baixando para: $savePath',
+          name: 'OsChatScreen._downloadFile');
+
+      // Baixar o arquivo
+      await _dio.download(
+        urlCorrigida,
+        savePath,
+        onReceiveProgress: (received, total) {
+          if (total != -1) {
+            developer.log(
+                "Progresso: ${(received / total * 100).toStringAsFixed(0)}%",
+                name: 'OsChatScreen._downloadFile');
+          }
+        },
+        options: Options(
+          headers: {
+            'Accept': '*/*',
+          },
+          responseType: ResponseType.bytes,
+          followRedirects: true,
+          validateStatus: (status) {
+            return status! < 500;
+          },
+        ),
+      );
+
+      // Verificar se o arquivo foi salvo
+      final file = File(savePath);
+      if (await file.exists()) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Download concluído! Salvo em: ${dir.path}'),
+              backgroundColor: Colors.green,
+              action: SnackBarAction(
+                label: 'ABRIR',
+                textColor: Colors.white,
+                onPressed: () async {
+                  final result = await OpenFilex.open(savePath);
+                  if (result.type != ResultType.done) {
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text('Erro ao abrir arquivo: ${result.message}'),
+                          backgroundColor: Colors.red,
+                        ),
+                      );
+                    }
+                  }
+                },
+              ),
+              duration: const Duration(seconds: 5),
+            ),
+          );
+        }
+      } else {
+        throw Exception('Arquivo não foi salvo corretamente');
+      }
+      
+    } catch (e) {
+      developer.log('Erro durante o download: $e',
+          name: 'OsChatScreen._downloadFile');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Erro no download: ${e.toString()}'),
+            backgroundColor: Colors.red,
+            duration: const Duration(seconds: 5),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isDownloading = false;
+          _downloadingFile = '';
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.grey[100],
+      // CORREÇÃO 1: Habilita o redimensionamento quando o teclado aparece
+      resizeToAvoidBottomInset: true,
       appBar: AppBar(
         backgroundColor: Colors.white,
         elevation: 1.0,
@@ -460,168 +677,208 @@ class _OsChatScreenState extends State<OsChatScreen> {
                 fontSize: 18)),
         centerTitle: true,
       ),
-      body: Column(
-        children: <Widget>[
-          Expanded(
-            child: StreamBuilder<QuerySnapshot>(
-              stream: FirebaseFirestore.instance
-                  .collection("ordensServico")
-                  .doc(widget.osId)
-                  .collection("mensagens")
-                  .orderBy("timestamp", descending: false)
-                  .snapshots(),
-              builder: (BuildContext context,
-                  AsyncSnapshot<QuerySnapshot> snapshot) {
-                if (snapshot.hasError) {
-                  return Center(child: Text("Erro: ${snapshot.error}"));
-                }
-                if (snapshot.connectionState == ConnectionState.waiting) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-                if (snapshot.data == null || snapshot.data!.docs.isEmpty) {
-                  return const Center(
-                      child: Text("Nenhuma mensagem ainda. Seja o primeiro!"));
-                }
+      // CORREÇÃO 2: Envolve o conteúdo em SafeArea para evitar sobreposição
+      body: SafeArea(
+        // CORREÇÃO 3: Mantém o padding inferior para evitar sobreposição com botões do sistema
+        bottom: false,
+        child: Column(
+          children: <Widget>[
+            Expanded(
+              child: StreamBuilder<QuerySnapshot>(
+                stream: FirebaseFirestore.instance
+                    .collection("ordensServico")
+                    .doc(widget.osId)
+                    .collection("mensagens")
+                    .orderBy("timestamp", descending: false)
+                    .snapshots(),
+                builder: (BuildContext context,
+                    AsyncSnapshot<QuerySnapshot> snapshot) {
+                  if (snapshot.hasError) {
+                    return Center(child: Text("Erro: ${snapshot.error}"));
+                  }
+                  if (snapshot.connectionState == ConnectionState.waiting) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  if (snapshot.data == null || snapshot.data!.docs.isEmpty) {
+                    return const Center(
+                        child:
+                            Text("Nenhuma mensagem ainda. Seja o primeiro!"));
+                  }
 
-                WidgetsBinding.instance
-                    .addPostFrameCallback((_) => _scrollToBottom());
+                  WidgetsBinding.instance
+                      .addPostFrameCallback((_) => _scrollToBottom());
 
-                return ListView(
-                  controller: _scrollController,
-                  padding: const EdgeInsets.all(10.0),
-                  children:
-                      snapshot.data!.docs.map((DocumentSnapshot document) {
-                    ChatMessage message = ChatMessage.fromFirestore(document);
-                    return _buildMessageBubble(message);
-                  }).toList(),
-                );
-              },
-            ),
-          ),
-          if (_isUploading)
-            Container(
-              padding:
-                  const EdgeInsets.symmetric(vertical: 8.0, horizontal: 16.0),
-              color: Colors.amber[100],
-              child: Row(
-                children: [
-                  const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      valueColor: AlwaysStoppedAnimation<Color>(Colors.amber),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      _uploadProgress,
-                      style: const TextStyle(fontSize: 14),
-                      maxLines: 1,
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close, size: 20),
-                    onPressed: () {
-                      setState(() {
-                        _selectedFile = null;
-                        _isUploading = false;
-                      });
-                    },
-                  ),
-                ],
+                  return ListView(
+                    controller: _scrollController,
+                    padding: const EdgeInsets.all(10.0),
+                    // CORREÇÃO 4: Adiciona padding inferior para garantir que a última mensagem não fique escondida
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    children:
+                        snapshot.data!.docs.map((DocumentSnapshot document) {
+                      ChatMessage message = ChatMessage.fromFirestore(document);
+                      return _buildMessageBubble(message);
+                    }).toList(),
+                  );
+                },
               ),
             ),
-          if (_selectedFile != null && !_isUploading)
-            Container(
-              padding:
-                  const EdgeInsets.symmetric(vertical: 8.0, horizontal: 16.0),
-              color: Colors.blue[50],
-              child: Row(
-                children: [
-                  Icon(
-                    _getFileIcon(_selectedFile!.name),
-                    color: Colors.blue[700],
-                    size: 20,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      'Arquivo: ${_selectedFile!.name.length > 20 ? _selectedFile!.name.substring(0, 20) + "..." : _selectedFile!.name}',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: Colors.blue[700],
+            if (_isUploading)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(vertical: 8.0, horizontal: 16.0),
+                color: Colors.amber[100],
+                child: Row(
+                  children: [
+                    const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        valueColor: AlwaysStoppedAnimation<Color>(Colors.amber),
                       ),
-                      maxLines: 1,
-                      softWrap: false,
                     ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close, size: 20),
-                    onPressed: () {
-                      setState(() {
-                        _selectedFile = null;
-                      });
-                    },
-                  ),
-                ],
-              ),
-            ),
-          Container(
-            decoration: BoxDecoration(
-              color: Colors.white,
-              boxShadow: [
-                BoxShadow(
-                  offset: const Offset(0, -2),
-                  blurRadius: 4,
-                  color: Colors.black.withOpacity(0.1),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        _uploadProgress,
+                        style: const TextStyle(fontSize: 14),
+                        maxLines: 1,
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, size: 20),
+                      onPressed: () {
+                        setState(() {
+                          _selectedFile = null;
+                          _isUploading = false;
+                        });
+                      },
+                    ),
+                  ],
                 ),
-              ],
-            ),
-            child: Padding(
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
-              child: Row(
-                children: <Widget>[
-                  IconButton(
-                    icon: const Icon(Icons.attach_file),
-                    onPressed: _pickFile,
-                    color: Colors.grey[700],
-                  ),
-                  Expanded(
-                    child: TextField(
-                      controller: _textController,
-                      decoration: InputDecoration(
-                        hintText: _selectedFile != null
-                            ? "Adicione um comentário ao arquivo..."
-                            : "Digite uma mensagem...",
-                        border: InputBorder.none,
-                        contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 16.0, vertical: 8.0),
+              ),
+            if (_isDownloading)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(vertical: 8.0, horizontal: 16.0),
+                color: Colors.blue[100],
+                child: Row(
+                  children: [
+                    const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        valueColor: AlwaysStoppedAnimation<Color>(Colors.blue),
                       ),
-                      textCapitalization: TextCapitalization.sentences,
-                      keyboardType: TextInputType.multiline,
-                      maxLines: 5,
-                      minLines: 1,
                     ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        'Baixando $_downloadingFile...',
+                        style: const TextStyle(fontSize: 14),
+                        maxLines: 1,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            if (_selectedFile != null && !_isUploading)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(vertical: 8.0, horizontal: 16.0),
+                color: Colors.blue[50],
+                child: Row(
+                  children: [
+                    Icon(
+                      _getFileIcon(_selectedFile!.name),
+                      color: Colors.blue[700],
+                      size: 20,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        'Arquivo: ${_selectedFile!.name.length > 20 ? _selectedFile!.name.substring(0, 20) + "..." : _selectedFile!.name}',
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: Colors.blue[700],
+                        ),
+                        maxLines: 1,
+                        softWrap: false,
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, size: 20),
+                      onPressed: () {
+                        setState(() {
+                          _selectedFile = null;
+                        });
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            // CORREÇÃO 5: Container de input com SafeArea próprio
+            SafeArea(
+              top: false,
+              child: Container(
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  boxShadow: [
+                    BoxShadow(
+                      offset: const Offset(0, -2),
+                      blurRadius: 4,
+                      color: Colors.black.withOpacity(0.1),
+                    ),
+                  ],
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 8.0, vertical: 4.0),
+                  child: Row(
+                    children: <Widget>[
+                      IconButton(
+                        icon: const Icon(Icons.attach_file),
+                        onPressed: _pickFile,
+                        color: Colors.grey[700],
+                      ),
+                      Expanded(
+                        child: TextField(
+                          controller: _textController,
+                          focusNode:
+                              _focusNode, // CORREÇÃO 6: Adiciona FocusNode
+                          decoration: InputDecoration(
+                            hintText: _selectedFile != null
+                                ? "Adicione um comentário ao arquivo..."
+                                : "Digite uma mensagem...",
+                            border: InputBorder.none,
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 16.0, vertical: 8.0),
+                          ),
+                          textCapitalization: TextCapitalization.sentences,
+                          keyboardType: TextInputType.multiline,
+                          maxLines: 5,
+                          minLines: 1,
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.send),
+                        onPressed: _textController.text.trim().isNotEmpty ||
+                                _selectedFile != null
+                            ? () => _sendMessage(_textController.text)
+                            : null,
+                        color: _textController.text.trim().isNotEmpty ||
+                                _selectedFile != null
+                            ? Colors.green
+                            : Colors.grey,
+                      ),
+                    ],
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.send),
-                    onPressed: _textController.text.trim().isNotEmpty ||
-                            _selectedFile != null
-                        ? () => _sendMessage(_textController.text)
-                        : null,
-                    color: _textController.text.trim().isNotEmpty ||
-                            _selectedFile != null
-                        ? Colors.green
-                        : Colors.grey,
-                  ),
-                ],
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -723,7 +980,7 @@ class _OsChatScreenState extends State<OsChatScreen> {
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(8.0),
                         child: Image.network(
-                          message.fileUrl!,
+                          _corrigirUrlStorage(message.fileUrl!),
                           fit: BoxFit.cover,
                           width: double.infinity,
                           height: 200,
@@ -757,53 +1014,83 @@ class _OsChatScreenState extends State<OsChatScreen> {
                   if (isFile && !isImage && message.fileUrl != null)
                     Padding(
                       padding: const EdgeInsets.all(8.0),
-                      child: GestureDetector(
-                        onTap: () => _openFile(
-                            message.fileUrl!, message.fileName ?? 'arquivo'),
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color: Colors.grey[200],
-                            borderRadius: BorderRadius.circular(8.0),
-                          ),
-                          padding: const EdgeInsets.all(12.0),
-                          child: Row(
-                            children: [
-                              Icon(
-                                _getFileIcon(message.fileName ?? ''),
-                                color: Colors.blue[700],
-                                size: 24,
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    // Usando interpolação de string
-                                    Text(
-                                      message.fileName != null &&
-                                              message.fileName!.length > 15
-                                          ? '${message.fileName!.substring(0, 15)}...'
-                                          : message.fileName ?? 'Arquivo',
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 14,
-                                      ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.visible,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: Colors.grey[200],
+                          borderRadius: BorderRadius.circular(8.0),
+                        ),
+                        padding: const EdgeInsets.all(12.0),
+                        child: Row(
+                          children: [
+                            Icon(
+                              _getFileIcon(message.fileName ?? ''),
+                              color: Colors.blue[700],
+                              size: 36,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  // Usando interpolação de string
+                                  Text(
+                                    message.fileName != null &&
+                                            message.fileName!.length > 20
+                                        ? '${message.fileName!.substring(0, 20)}...'
+                                        : message.fileName ?? 'Arquivo',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 14,
                                     ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      'Toque para abrir',
-                                      style: TextStyle(
-                                        color: Colors.grey[700],
-                                        fontSize: 12,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Row(
+                                    children: [
+                                      // Botão Visualizar
+                                      Expanded(
+                                        child: ElevatedButton.icon(
+                                          icon: const Icon(Icons.visibility, size: 16),
+                                          label: const Text('Ver', style: TextStyle(fontSize: 12)),
+                                          style: ElevatedButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                            backgroundColor: Colors.blue[700],
+                                            foregroundColor: Colors.white,
+                                            minimumSize: const Size(0, 30),
+                                          ),
+                                          onPressed: () => _openFile(
+                                              message.fileUrl!, 
+                                              message.fileName ?? 'arquivo'
+                                          ),
+                                        ),
                                       ),
-                                    ),
-                                  ],
-                                ),
+                                      const SizedBox(width: 8),
+                                      // Botão Baixar
+                                      Expanded(
+                                        child: ElevatedButton.icon(
+                                          icon: const Icon(Icons.download, size: 16),
+                                          label: const Text('Baixar', style: TextStyle(fontSize: 12)),
+                                          style: ElevatedButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                            backgroundColor: Colors.green[700],
+                                            foregroundColor: Colors.white,
+                                            minimumSize: const Size(0, 30),
+                                          ),
+                                          onPressed: _isDownloading 
+                                              ? null 
+                                              : () => _downloadFile(
+                                                  message.fileUrl!, 
+                                                  message.fileName ?? 'arquivo'
+                                              ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ),

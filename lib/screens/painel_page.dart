@@ -3,21 +3,29 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'dart:developer' as developer;
 
-// **** MODIFICADO: Importa a tela correta ****
 import 'fazenda_departamentos_page.dart';
+import 'notifications_panel.dart';
+import 'login_page.dart'; // 🔥 IMPORTANTE: Adicionar este import
+import 'gestor_fazendas_page.dart';
+import 'gestor_acertos_page.dart';
+import 'minhas_fazendas_page.dart';
+import 'solicitar_analise_page.dart';
+import '../services/acesso_usuario_service.dart';
+import '../services/notification_service.dart';
+import '../modules/geopdf/screens/geopdf_list_page.dart';
 
 // --- Placeholder Model (Use your actual Imovel model) ---
 class Imovel {
   final String id;
-  final String nomeFazenda; // Confirmed field name from user's text file
+  final String nomeFazenda;
 
   Imovel({required this.id, required this.nomeFazenda});
 
   factory Imovel.fromFirestore(DocumentSnapshot doc) {
     Map data = doc.data() as Map<String, dynamic>;
-    // Use 'nomeFazenda' as confirmed from the text file
     return Imovel(
       id: doc.id,
       nomeFazenda: data['nomeFazenda'] ?? 'Nome Indisponível',
@@ -33,30 +41,154 @@ class PainelPage extends StatefulWidget {
   State<PainelPage> createState() => _PainelPageState();
 }
 
-class _PainelPageState extends State<PainelPage> {
+// 🔥 CORREÇÃO CRÍTICA: Adicionar WidgetsBindingObserver
+class _PainelPageState extends State<PainelPage> with WidgetsBindingObserver {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
-  String _displayUserName = ""; // For display (e.g., first name)
-  String? _fullUserName; // For query (full name from prefs)
+  String _displayUserName = "";
+  String? _fullUserName;
   Stream<List<Imovel>>? _fazendasStream;
   bool _isLoading = true;
+  bool _isLoggingOut = false; // 🔥 NOVO: Flag para prevenir múltiplos logouts
+
+  // 🔥 GESTOR: se true, o painel mostra a home de gestor — "Minhas fazendas"
+  // (só quando ele também é dono), "Fazendas vinculadas" e "Acertos do gestor".
+  bool _isGestor = false;
+  String _clienteDocId = "";
+
+  // 🌱 VISITANTE: conta criada pelo próprio usuário no app (autocadastro),
+  // sem cadastro em `clientes`. A home vira: Mapas de Campo (botão acima) +
+  // solicitar análise + WhatsApp — sem lista de fazendas/O.S.
+  bool _isVisitante = false;
+
+  // 🔥 GESTOR HÍBRIDO: true quando o usuário logado é DONO de algo —
+  // fazenda cadastrada (fazendas.clienteUid == uid) OU O.S. própria
+  // (ordensServico.clienteUid == uid). Controla o card "Minhas fazendas".
+  bool _temFazendasProprias = false;
 
   @override
   void initState() {
     super.initState();
+    
+    // 🔥 CRÍTICO: Adicionar observer do ciclo de vida
+    WidgetsBinding.instance.addObserver(this);
+    developer.log('🔄 Observer do ciclo de vida adicionado', name: 'PainelPage');
+    
     _loadUserDataAndSetupStream();
   }
 
+  // 🔥 NOVO: Método que detecta quando o app volta do background
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    
+    developer.log('🔄 Estado do app mudou: $state', name: 'PainelPage');
+    
+    switch (state) {
+      case AppLifecycleState.resumed:
+        // 🔥 App voltou para primeiro plano
+        developer.log('✅ PAINEL RESUMED - recarregando dados', name: 'PainelPage');
+        _onAppResumed();
+        break;
+        
+      case AppLifecycleState.paused:
+        developer.log('⏸️ PAINEL PAUSED', name: 'PainelPage');
+        break;
+        
+      case AppLifecycleState.inactive:
+        developer.log('🔸 PAINEL INACTIVE', name: 'PainelPage');
+        break;
+        
+      case AppLifecycleState.detached:
+        developer.log('🔻 PAINEL DETACHED', name: 'PainelPage');
+        break;
+        
+      case AppLifecycleState.hidden:
+        developer.log('👻 PAINEL HIDDEN', name: 'PainelPage');
+        break;
+    }
+  }
+
+  // 🔥 NOVO: Chamado quando app volta do background
+  Future<void> _onAppResumed() async {
+    try {
+      developer.log('🔄 Recarregando dados do painel...', name: 'PainelPage');
+      
+      // Verifica se o usuário ainda está autenticado
+      final user = _auth.currentUser;
+      if (user == null) {
+        developer.log('⚠️ Usuário desautenticado', name: 'PainelPage');
+        // Não precisa navegar - AuthWrapper vai fazer isso automaticamente
+        return;
+      }
+      
+      // Recarrega os dados do usuário
+      await _loadUserDataAndSetupStream();
+      
+      developer.log('✅ Dados do painel recarregados', name: 'PainelPage');
+    } catch (e) {
+      developer.log('⚠️ Erro ao recarregar dados: $e', name: 'PainelPage');
+    }
+  }
+
   Future<void> _loadUserDataAndSetupStream() async {
-    setState(() {
-      _isLoading = true;
-    });
     developer.log("Iniciando carregamento de dados...", name: "PainelPage");
     try {
       final prefs = await SharedPreferences.getInstance();
-      _fullUserName = prefs.getString('clienteNome');
+
+      // 🔥 SEMPRE re-resolve o contexto do usuário ATUAL (não confia em cache de
+      // sessão anterior). Isso garante detecção de gestor a cada abertura e
+      // corrige nome/uid antigos que possam estar no SharedPreferences.
+      final uid = _auth.currentUser?.uid;
+      if (uid != null) {
+        try {
+          final dados = await AcessoUsuarioService.resolverAcesso(uid);
+          await AcessoUsuarioService.salvar(dados);
+          _isGestor = dados.isGestor;
+          _isVisitante = dados.isVisitante;
+          _clienteDocId = dados.clienteDocId;
+          _fullUserName = dados.clienteNome;
+        } catch (e) {
+          developer.log('Erro ao resolver acesso: $e', name: 'PainelPage');
+          _isGestor = prefs.getBool('isGestor') ?? false;
+          _isVisitante = prefs.getBool('isVisitante') ?? false;
+          _clienteDocId = prefs.getString('clienteDocId') ?? '';
+          _fullUserName = prefs.getString('clienteNome');
+        }
+      } else {
+        _isGestor = prefs.getBool('isGestor') ?? false;
+        _isVisitante = prefs.getBool('isVisitante') ?? false;
+        _clienteDocId = prefs.getString('clienteDocId') ?? '';
+        _fullUserName = prefs.getString('clienteNome');
+      }
       _displayUserName = _fullUserName?.split(' ').first ?? "Cliente";
+
+      developer.log(
+        'PAINEL _isGestor=$_isGestor _clienteDocId=$_clienteDocId '
+        '_fullUserName=$_fullUserName '
+        'modoAcesso=${prefs.getString('modoAcesso')}',
+        name: 'PainelPage',
+      );
+
+      // 🔥 GESTOR HÍBRIDO: decide o card "Minhas fazendas". NÃO depende só da
+      // coleção fazendas — pode existir O.S. própria sem cadastro de fazenda
+      // (ou cadastro sem clienteUid preenchido).
+      _temFazendasProprias = false;
+      if (_isGestor && uid != null) {
+        _temFazendasProprias = await _verificarSeTemFazendasProprias(uid);
+        developer.log('PAINEL temFazendasProprias=$_temFazendasProprias',
+            name: 'PainelPage');
+      }
+
+      // Reinicia o serviço de notificação para o usuário ATUAL (evita listeners
+      // do usuário anterior e nome antigo nos logs).
+      try {
+        await NotificationService().ensureForCurrentUser();
+      } catch (e) {
+        developer.log('Erro ao reiniciar NotificationService: $e',
+            name: 'PainelPage');
+      }
 
       developer.log("Nome completo carregado para query: $_fullUserName",
           name: "PainelPage");
@@ -67,96 +199,443 @@ class _PainelPageState extends State<PainelPage> {
         developer.log(
             "Configurando stream para coleção principal 'fazendas' onde 'cliente' == $_fullUserName",
             name: "PainelPage");
+
+        // Configurar o stream — filtra pelo dono (clienteUid == uid).
+        // (_fullUserName é usado só para exibição/saudação, não na query.)
         _fazendasStream = _firestore
             .collection('fazendas')
-            .where('cliente', isEqualTo: _fullUserName)
+            .where('clienteUid',
+                isEqualTo: FirebaseAuth.instance.currentUser?.uid)
             .snapshots()
             .map((snapshot) {
           developer.log(
               "Recebido snapshot da coleção 'fazendas'. Docs: ${snapshot.docs.length}",
               name: "PainelPage");
-          if (snapshot.docs.isEmpty) {
-            developer.log(
-                "Nenhum documento encontrado na coleção 'fazendas' para o cliente '$_fullUserName'.",
-                name: "PainelPage");
-          }
-          return snapshot.docs.map((doc) {
-            developer.log("Mapeando doc fazenda: ${doc.id} -> ${doc.data()}",
-                name: "PainelPage");
-            return Imovel.fromFirestore(doc);
-          }).toList();
-        }).handleError((error) {
-          developer.log("Erro no stream de fazendas: $error",
-              name: "PainelPage");
-          // Retorna lista vazia em caso de erro para não quebrar o StreamBuilder
-          return <Imovel>[];
+          return snapshot.docs.map((doc) => Imovel.fromFirestore(doc)).toList();
         });
+
+        if (mounted) {
+          setState(() {
+            _isLoading = false;
+          });
+        }
       } else {
         developer.log(
             "Nome completo do cliente nulo ou vazio. Nenhuma fazenda será carregada.",
             name: "PainelPage");
         _displayUserName = "Visitante";
-        _fazendasStream = Stream.value([]); // Emite lista vazia
+        _fazendasStream = Stream.value([]);
+
+        if (mounted) {
+          setState(() {
+            _isLoading = false;
+          });
+        }
       }
     } catch (e) {
       developer.log(
           "Erro ao carregar dados do SharedPreferences ou configurar stream: $e",
           name: "PainelPage");
       _displayUserName = "Erro";
-      _fazendasStream = Stream.error(e); // Propaga o erro para o StreamBuilder
-    } finally {
+      _fazendasStream = Stream.value([]);
+
       if (mounted) {
         setState(() {
           _isLoading = false;
         });
-        developer.log("Carregamento inicial concluído.", name: "PainelPage");
       }
     }
   }
 
-  Future<void> _logout() async {
-    developer.log("Iniciando logout...", name: "PainelPage");
+  // 🔥 GESTOR HÍBRIDO: o usuário é DONO de algo? Consulta as DUAS fontes com
+  // limit(1) (barato): fazenda cadastrada com clienteUid == uid OU O.S. com
+  // clienteUid == uid. Ambas as queries são permitidas pelas regras (leitura
+  // do dono). Qualquer erro => false (o card só não aparece; nada quebra).
+  Future<bool> _verificarSeTemFazendasProprias(String uid) async {
     try {
-      await _auth.signOut();
+      final fazendasSnap = await _firestore
+          .collection('fazendas')
+          .where('clienteUid', isEqualTo: uid)
+          .limit(1)
+          .get();
+      if (fazendasSnap.docs.isNotEmpty) return true;
+
+      final osSnap = await _firestore
+          .collection('ordensServico')
+          .where('clienteUid', isEqualTo: uid)
+          .limit(1)
+          .get();
+      return osSnap.docs.isNotEmpty;
+    } catch (e) {
+      developer.log('Erro ao verificar fazendas próprias: $e',
+          name: 'PainelPage');
+      return false;
+    }
+  }
+
+  // 🔥 FUNÇÃO DE LOGOUT CORRIGIDA
+  Future<void> _logout() async {
+    // 🔥 CRÍTICO: Prevenir múltiplas execuções
+    if (_isLoggingOut) {
+      developer.log("⚠️ Logout já em andamento, ignorando...", name: "PainelPage");
+      return;
+    }
+    
+    setState(() {
+      _isLoggingOut = true;
+    });
+    
+    developer.log("🔴 Iniciando logout...", name: "PainelPage");
+    
+    try {
+      // 1. Limpar dados locais
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('clienteDocId');
       await prefs.remove('clienteNome');
-      developer.log(
-          "Logout bem-sucedido. Navegando para Login (via AuthWrapper).",
-          name: "PainelPage");
-      // O AuthWrapper cuidará da navegação
-    } catch (e) {
-      developer.log("Erro ao fazer logout: $e", name: "PainelPage");
+      await prefs.remove('clienteUid');
+      await prefs.remove('isGestor');
+      await prefs.remove('isVisitante');
+      await prefs.remove('modoAcesso');
+      await prefs.remove('gestorId');
+
+      // Para os listeners de notificação do usuário que está saindo.
+      NotificationService().dispose();
+
+      developer.log("✅ Dados locais limpos", name: "PainelPage");
+      
+      // 2. Fazer logout do Firebase
+      await _auth.signOut();
+      
+      developer.log("✅ Logout do Firebase bem-sucedido", name: "PainelPage");
+      
+      // 🔥 3. SOLUÇÃO: Navegar explicitamente para LoginPage e limpar pilha
       if (mounted) {
+        Navigator.of(context).pushAndRemoveUntil(
+          MaterialPageRoute(builder: (context) => const LoginPage()),
+          (Route<dynamic> route) => false, // Remove todas as rotas anteriores
+        );
+        developer.log("✅ Navegação para LoginPage concluída", name: "PainelPage");
+      }
+      
+    } catch (e) {
+      developer.log("❌ Erro ao fazer logout: $e", name: "PainelPage");
+      
+      // Resetar flag em caso de erro
+      if (mounted) {
+        setState(() {
+          _isLoggingOut = false;
+        });
+        
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-              content: Text('Erro ao sair. Tente novamente.'),
-              backgroundColor: Colors.red),
+          SnackBar(
+            content: Text('Erro ao sair: ${e.toString()}'),
+            backgroundColor: Colors.red,
+            duration: const Duration(seconds: 3),
+          ),
         );
       }
     }
   }
 
-  // **** ADICIONADO/CORRIGIDO: Função para navegar para a tela de Departamentos da Fazenda ****
+  @override
+  void dispose() {
+    // 🔥 IMPORTANTE: Remover observer ao descartar o widget
+    WidgetsBinding.instance.removeObserver(this);
+    developer.log('🔄 Observer do ciclo de vida removido', name: 'PainelPage');
+    super.dispose();
+  }
+
+  // 🔥 GESTOR: home com três caminhos — minhas fazendas (quando o gestor
+  // também é DONO de fazendas), fazendas vinculadas e acertos.
+  Widget _buildGestorHome() {
+    const Color agrogeoGreen = Color(0xFF388E3C);
+    final String nomeGestor = _fullUserName ?? 'Gestor';
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.symmetric(horizontal: 20.0, vertical: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: agrogeoGreen.withOpacity(0.08),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: agrogeoGreen.withOpacity(0.25)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.supervisor_account, color: agrogeoGreen),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    'Modo Gestor — você acompanha as O.S. vinculadas a você, de vários proprietários.',
+                    style: TextStyle(fontSize: 14, color: Colors.grey[800]),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+          // 🔥 GESTOR HÍBRIDO (dono + gestor): o modo gestor substitui a lista
+          // de fazendas do painel, então este card devolve o acesso ao que é
+          // PRÓPRIO (fluxo normal de cliente). Aparece quando o usuário é DONO
+          // de algo: fazenda cadastrada OU O.S. própria (clienteUid == uid) —
+          // ver _verificarSeTemFazendasProprias. Gestor "puro" vê a home
+          // exatamente como antes.
+          if (_temFazendasProprias) ...[
+            _buildGestorCard(
+              icon: Icons.home_work,
+              titulo: 'Minhas fazendas',
+              subtitulo: 'Suas fazendas e O.S. como proprietário.',
+              onTap: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (context) => MinhasFazendasPage(
+                      nomeCliente: _fullUserName ?? '',
+                    ),
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 16),
+          ],
+          _buildGestorCard(
+            icon: Icons.agriculture,
+            titulo: 'Fazendas vinculadas',
+            subtitulo: 'Fazendas de outros proprietários sob sua gestão.',
+            onTap: () {
+              if (_clienteDocId.isEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Cadastro de gestor não encontrado.')),
+                );
+                return;
+              }
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (context) => GestorFazendasPage(
+                    gestorId: _clienteDocId,
+                    nomeGestor: nomeGestor,
+                  ),
+                ),
+              );
+            },
+          ),
+          const SizedBox(height: 16),
+          _buildGestorCard(
+            icon: Icons.account_balance_wallet,
+            titulo: 'Acertos do gestor',
+            subtitulo: 'Totais contratados, pagos e pendentes em tempo real.',
+            onTap: () {
+              if (_clienteDocId.isEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Cadastro de gestor não encontrado.')),
+                );
+                return;
+              }
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (context) => GestorAcertosPage(
+                    gestorId: _clienteDocId,
+                    nomeGestor: nomeGestor,
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGestorCard({
+    required IconData icon,
+    required String titulo,
+    required String subtitulo,
+    required VoidCallback onTap,
+  }) {
+    const Color agrogeoGreen = Color(0xFF388E3C);
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(18),
+      elevation: 4,
+      shadowColor: Colors.black.withOpacity(0.15),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: agrogeoGreen.withOpacity(0.12),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Icon(icon, color: agrogeoGreen, size: 30),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(titulo,
+                        style: const TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF2E7D32))),
+                    const SizedBox(height: 4),
+                    Text(subtitulo,
+                        style: TextStyle(fontSize: 13, color: Colors.grey[600])),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right, color: Colors.grey[400]),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // 🌱 VISITANTE: home sem fazendas/O.S. — os cards reutilizam o visual do
+  // gestor (_buildGestorCard). O botão "Mapas de Campo" já fica acima, fora
+  // desta seção, e funciona offline.
+  Widget _buildVisitanteHome() {
+    const Color agrogeoGreen = Color(0xFF388E3C);
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.symmetric(horizontal: 20.0, vertical: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: agrogeoGreen.withOpacity(0.08),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: agrogeoGreen.withOpacity(0.25)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.explore, color: agrogeoGreen),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    'Use os Mapas de Campo acima: importe seus GeoPDFs e '
+                    'navegue offline com GPS. Quando você virar cliente '
+                    'AGROGEO, suas fazendas e O.S. aparecem aqui.',
+                    style: TextStyle(fontSize: 14, color: Colors.grey[800]),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+          _buildGestorCard(
+            icon: Icons.travel_explore,
+            titulo: 'Solicitar análise gratuita',
+            subtitulo: 'Descubra o que existe sobre o seu imóvel nos órgãos '
+                'oficiais — CAR, CCIR, ITR, SIGEF e mais.',
+            onTap: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (context) => const SolicitarAnalisePage(),
+                ),
+              );
+            },
+          ),
+          const SizedBox(height: 16),
+          _buildGestorCard(
+            icon: Icons.chat,
+            titulo: 'Falar com a AGROGEO',
+            subtitulo: 'Atendimento direto pelo WhatsApp.',
+            onTap: _abrirWhatsAppPainel,
+          ),
+        ],
+      ),
+    );
+  }
+
+  // Mesmo número/mensagem do contato do login (_openWhatsApp).
+  Future<void> _abrirWhatsAppPainel() async {
+    const phoneNumber = '5593984144452'; // (93) 98414-4452
+    const message =
+        'Olá! Gostaria de saber mais sobre os serviços da Agrogeo Brasil.';
+    final url = Uri.parse(
+        'https://wa.me/$phoneNumber?text=${Uri.encodeComponent(message)}');
+    try {
+      if (await canLaunchUrl(url)) {
+        await launchUrl(url, mode: LaunchMode.externalApplication);
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Não foi possível abrir o WhatsApp')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Erro ao abrir WhatsApp: $e')),
+        );
+      }
+    }
+  }
+
+  // 🗺️ Botão "Mapas de Campo" do painel — mesmo nome/ícone do botão da tela
+  // da fazenda, abrindo a MESMA GeoPdfListPage (uma única lista de mapas).
+  Widget _buildMapasDeCampoButton() {
+    const Color agrogeoGreen = Color(0xFF388E3C);
+    return ElevatedButton.icon(
+      icon: const Icon(Icons.map, color: Colors.white, size: 24),
+      label: const Text(
+        'Mapas de Campo',
+        style: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.bold,
+          color: Colors.white,
+        ),
+      ),
+      style: ElevatedButton.styleFrom(
+        backgroundColor: agrogeoGreen,
+        padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 14),
+        minimumSize: const Size.fromHeight(48),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+        ),
+        elevation: 4,
+        shadowColor: Colors.black.withOpacity(0.3),
+      ),
+      onPressed: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (context) => const GeoPdfListPage()),
+        );
+      },
+    );
+  }
+
   void _navegarParaFazendaDepartamentos(String nomeFazenda) {
     if (_fullUserName == null) {
       developer.log(
           "Erro: Nome completo do cliente não disponível para navegação.",
           name: "PainelPage");
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Erro ao obter dados do cliente.')),
+        const SnackBar(
+            content: Text('Erro: dados do cliente não disponíveis.')),
       );
       return;
     }
-    developer.log(
-        'Navegando para Fazenda Departamentos: Cliente=$_fullUserName, Fazenda=$nomeFazenda',
-        name: "PainelPage");
     Navigator.push(
       context,
       MaterialPageRoute(
         builder: (context) => FazendaDepartamentosPage(
-          nomeCliente: _fullUserName!, // Passa o nome completo usado na query
           nomeFazenda: nomeFazenda,
+          nomeCliente: _fullUserName!,
         ),
       ),
     );
@@ -164,24 +643,90 @@ class _PainelPageState extends State<PainelPage> {
 
   @override
   Widget build(BuildContext context) {
-    const Color topGradientColor = Color(0xFFB3E5FC);
-    const Color bottomGradientColor = Color(0xFFC8E6C9);
-    const Color agrogeoGreen = Color(0xFF388E3C);
-    const Color brasilYellow = Color(0xFFFFD600);
+    const Color agrogeoGreen = Color(0xFF4CAF50);
+    const Color brasilYellow = Color(0xFFFFEB3B);
     const Color cardBackground = Colors.white;
     const Color textColor = Colors.black87;
-    const Color plantColor = agrogeoGreen; // Definição mantida e correta
+    const Color topGradientColor = Color(0xFFE8F5E9);
+    const Color bottomGradientColor = Color(0xFFFFFFFF);
+    const Color plantColor = Color(0xFF66BB6A);
 
     return Scaffold(
+      backgroundColor: topGradientColor,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
-        automaticallyImplyLeading: false,
+        title: const Text(''),
         actions: [
+          StreamBuilder<QuerySnapshot>(
+            stream: _firestore
+                .collection('mensagens')
+                .where('clienteUid',
+                    isEqualTo: FirebaseAuth.instance.currentUser?.uid)
+                .where('lida', isEqualTo: false)
+                .snapshots(),
+            builder: (context, snapshot) {
+              final unreadCount = snapshot.hasData ? snapshot.data!.docs.length : 0;
+
+              return Stack(
+                alignment: Alignment.center,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.notifications_outlined,
+                        color: agrogeoGreen),
+                    tooltip: 'Notificações',
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (context) => const NotificationsPanel(),
+                        ),
+                      );
+                    },
+                  ),
+                  if (unreadCount > 0)
+                    Positioned(
+                      right: 8,
+                      top: 8,
+                      child: Container(
+                        padding: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          color: Colors.red,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        constraints: const BoxConstraints(
+                          minWidth: 16,
+                          minHeight: 16,
+                        ),
+                        child: Text(
+                          unreadCount > 99 ? '99+' : '$unreadCount',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+          // 🔥 BOTÃO DE LOGOUT CORRIGIDO
           IconButton(
-            icon: const Icon(Icons.logout, color: agrogeoGreen),
+            icon: _isLoggingOut 
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      valueColor: AlwaysStoppedAnimation<Color>(agrogeoGreen),
+                    ),
+                  )
+                : const Icon(Icons.logout, color: agrogeoGreen),
             tooltip: 'Sair',
-            onPressed: _logout,
+            onPressed: _isLoggingOut ? null : _logout, // 🔥 Desabilita se já está fazendo logout
           ),
         ],
       ),
@@ -234,7 +779,22 @@ class _PainelPageState extends State<PainelPage> {
                   ],
                 ),
               ),
-              // --- Fazendas List Section ---
+              // 🗺️ MAPAS DE CAMPO (GeoPDF offline): acesso direto do painel,
+              // SEM depender da lista de fazendas (que exige internet). Os
+              // mapas importados ficam no aparelho e o GPS funciona offline,
+              // então o botão fica FORA do StreamBuilder e aparece sempre —
+              // inclusive durante o loading e no modo gestor. O botão dentro
+              // de FazendaDepartamentosPage permanece (aditivo).
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20.0, 0, 20.0, 14.0),
+                child: _buildMapasDeCampoButton(),
+              ),
+              // --- Seção principal (gestor x visitante x cliente) ---
+              if (_isGestor)
+                Expanded(child: _buildGestorHome())
+              else if (_isVisitante && !_isLoading)
+                Expanded(child: _buildVisitanteHome())
+              else
               Expanded(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 20.0),
@@ -245,8 +805,7 @@ class _PainelPageState extends State<PainelPage> {
                           stream: _fazendasStream,
                           builder: (context, snapshot) {
                             if (snapshot.connectionState ==
-                                    ConnectionState.waiting &&
-                                _fazendasStream != null) {
+                                ConnectionState.waiting) {
                               return const Center(
                                   child: CircularProgressIndicator(
                                       color: agrogeoGreen));
@@ -297,25 +856,21 @@ class _PainelPageState extends State<PainelPage> {
                                     shadowColor: Colors.black.withOpacity(0.2),
                                     child: InkWell(
                                       borderRadius: BorderRadius.circular(30),
-                                      // **** MODIFICADO: onTap agora navega para FazendaDepartamentosPage ****
                                       onTap: () =>
                                           _navegarParaFazendaDepartamentos(
                                               fazenda.nomeFazenda),
                                       child: Container(
                                         padding: const EdgeInsets.symmetric(
-                                            vertical:
-                                                16.0, // Padding vertical original
+                                            vertical: 16.0,
                                             horizontal: 16.0),
                                         child: Row(
-                                          mainAxisAlignment: MainAxisAlignment
-                                              .center, // Centraliza o nome
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
                                           children: [
-                                            // Nome da Fazenda
                                             Expanded(
                                               child: Text(
                                                 fazenda.nomeFazenda,
-                                                textAlign: TextAlign
-                                                    .center, // Centraliza o texto
+                                                textAlign: TextAlign.center,
                                                 style: const TextStyle(
                                                   fontSize: 16,
                                                   fontWeight: FontWeight.w500,
@@ -324,7 +879,6 @@ class _PainelPageState extends State<PainelPage> {
                                                 overflow: TextOverflow.ellipsis,
                                               ),
                                             ),
-                                            // **** REMOVIDO: IconButton de dashboard ****
                                           ],
                                         ),
                                       ),

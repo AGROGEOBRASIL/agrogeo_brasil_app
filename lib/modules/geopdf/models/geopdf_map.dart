@@ -26,6 +26,11 @@ class GeoPdfMap {
   /// Se o georreferenciamento ISO32000 foi lido com sucesso.
   final bool isGeoreferenced;
 
+  /// Motivo pelo qual o georreferenciamento não foi aceito (CRS não
+  /// suportado, GPTS ausente/insuficiente, erro do parser...). Null quando
+  /// [isGeoreferenced] é true.
+  final String? georefError;
+
   /// EPSG do GCS, quando georreferenciado.
   final int? epsg;
 
@@ -42,6 +47,7 @@ class GeoPdfMap {
     required this.sizeBytes,
     required this.importedAtMillis,
     required this.isGeoreferenced,
+    this.georefError,
     this.epsg,
     this.minLat,
     this.maxLat,
@@ -62,6 +68,7 @@ class GeoPdfMap {
         sizeBytes: sizeBytes,
         importedAtMillis: importedAtMillis,
         isGeoreferenced: isGeoreferenced,
+        georefError: georefError,
         epsg: epsg,
         minLat: minLat,
         maxLat: maxLat,
@@ -76,6 +83,7 @@ class GeoPdfMap {
         'sizeBytes': sizeBytes,
         'importedAtMillis': importedAtMillis,
         'isGeoreferenced': isGeoreferenced,
+        'georefError': georefError,
         'epsg': epsg,
         'minLat': minLat,
         'maxLat': maxLat,
@@ -90,6 +98,7 @@ class GeoPdfMap {
         sizeBytes: (json['sizeBytes'] as num).toInt(),
         importedAtMillis: (json['importedAtMillis'] as num).toInt(),
         isGeoreferenced: json['isGeoreferenced'] as bool? ?? false,
+        georefError: json['georefError'] as String?,
         epsg: (json['epsg'] as num?)?.toInt(),
         minLat: (json['minLat'] as num?)?.toDouble(),
         maxLat: (json['maxLat'] as num?)?.toDouble(),
