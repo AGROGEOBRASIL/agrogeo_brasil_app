@@ -1,22 +1,33 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <!-- Internet permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    
+
     <!-- Advertising ID permission (obrigatório para Firebase Analytics) -->
     <uses-permission android:name="com.google.android.gms.permission.AD_ID" />
-    
-    <!-- Storage permissions para Android 12 e inferior -->
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
-    
-    <!-- For Android 13+ (API level 33+) - SUFICIENTES para fotos, vídeos e áudio -->
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
-    
-    <!-- ❌ REMOVIDO: READ_MEDIA_DOCUMENTS - Causa rejeição no Google Play -->
-    <!-- ❌ REMOVIDO: MANAGE_EXTERNAL_STORAGE - Causa rejeição no Google Play -->
+
+    <!-- Permissões de mídia/armazenamento removidas do manifest final
+         (Photo and Video Permissions policy do Google Play). Seleção de
+         arquivos/fotos usa o seletor do sistema (SAF/Photo Picker) e o
+         salvamento em Downloads usa MediaStore — nenhum exige essas
+         permissões. tools:node="remove" também bloqueia permissões que
+         plugins tentem injetar no merge do manifest. -->
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_IMAGES"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_VIDEO"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_AUDIO"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        tools:node="remove" />
     
     <!-- For audio recording -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -35,9 +46,7 @@
     <application
         android:label="AGROGEO BRASIL"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher"
-        android:requestLegacyExternalStorage="true"
-        android:preserveLegacyExternalStorage="true">
+        android:icon="@mipmap/ic_launcher">
         
         <activity
             android:name=".MainActivity"

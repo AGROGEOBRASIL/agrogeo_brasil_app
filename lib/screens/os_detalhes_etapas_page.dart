@@ -437,7 +437,9 @@ class _OsDetalhesEtapasPageState extends State<OsDetalhesEtapasPage> {
         ext.contains('jpg') ||
         ext.contains('jpeg') ||
         ext.contains('gif') ||
-        ext.contains('webp')) return Icons.image;
+        ext.contains('webp')) {
+      return Icons.image;
+    }
     if (ext.contains('zip') || ext.contains('rar')) return Icons.archive;
     return Icons.attach_file; // Ícone padrão
   }

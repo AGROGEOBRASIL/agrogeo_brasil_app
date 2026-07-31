@@ -14,6 +14,7 @@ import 'gestor_acertos_page.dart';
 import 'minhas_fazendas_page.dart';
 import 'solicitar_analise_page.dart';
 import '../services/acesso_usuario_service.dart';
+import '../services/fcm_service.dart';
 import '../services/notification_service.dart';
 import '../modules/geopdf/screens/geopdf_list_page.dart';
 
@@ -302,8 +303,12 @@ class _PainelPageState extends State<PainelPage> with WidgetsBindingObserver {
       NotificationService().dispose();
 
       developer.log("✅ Dados locais limpos", name: "PainelPage");
-      
-      // 2. Fazer logout do Firebase
+
+      // 2. Desassociar o token FCM do usuário que está saindo (best-effort,
+      // com timeout interno — não bloqueia logout offline).
+      await FCMService().removerTokenAtual();
+
+      // 3. Fazer logout do Firebase
       await _auth.signOut();
       
       developer.log("✅ Logout do Firebase bem-sucedido", name: "PainelPage");

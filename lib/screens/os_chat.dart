@@ -14,6 +14,7 @@ import 'package:open_filex/open_filex.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:developer' as developer;
 import 'package:agrogeo_brasil_app_main/screens/pdf_viewer_screen.dart'; // IMPORT PARA VISUALIZAR PDF
+import 'package:agrogeo_brasil_app_main/utils/mime_utils.dart';
 
 class ChatMessage {
   final String id;
@@ -240,6 +241,84 @@ class _OsChatScreenState extends State<OsChatScreen> {
     return url;
   }
 
+  /// Sobe o anexo SOMENTE no layout novo por identificadores
+  /// (clientesApp/{clienteUid da O.S.}/ordens/{osId}/mensagens/{messageId}/),
+  /// que as regras validam por vínculo real. O layout legado por nome fica
+  /// apenas para LEITURA de anexos antigos — o app não escreve mais nele
+  /// (era o furo de upload cruzado documentado no Prompt 1).
+  Future<Reference> _uploadAnexo({
+    required String messageId,
+    required String fileName,
+    required String osClienteUid,
+  }) async {
+    if (osClienteUid.isEmpty) {
+      throw Exception(
+          'Esta O.S. ainda não tem vínculo de conta (clienteUid) — o anexo '
+          'não pode ser enviado. Envie a mensagem de texto ou fale com a '
+          'AGROGEO para vincular a O.S. à sua conta.');
+    }
+    final ref = FirebaseStorage.instance.ref().child(
+        'clientesApp/$osClienteUid/ordens/${widget.osId}/mensagens/$messageId/$fileName');
+    try {
+      await _executarUpload(ref, fileName);
+    } on FirebaseException catch (e) {
+      if (e.code == 'unauthorized' || e.code == 'permission-denied') {
+        // Regras novas do Storage ainda não publicadas ou vínculo inválido.
+        throw Exception(
+            'O envio de anexos está temporariamente indisponível '
+            '(atualização do servidor em andamento). Envie a mensagem de '
+            'texto e tente o anexo mais tarde.');
+      }
+      rethrow;
+    }
+    return ref;
+  }
+
+  Future<void> _executarUpload(Reference ref, String fileName) async {
+    final metadata = SettableMetadata(contentType: mimeParaArquivo(fileName));
+    UploadTask uploadTask;
+    if (kIsWeb) {
+      if (_selectedFile!.bytes == null) {
+        throw Exception("Arquivo sem dados para upload");
+      }
+      uploadTask = ref.putData(_selectedFile!.bytes!, metadata);
+    } else {
+      if (_selectedFile!.path == null) {
+        throw Exception("Caminho do arquivo não disponível");
+      }
+      uploadTask = ref.putFile(File(_selectedFile!.path!), metadata);
+    }
+
+    uploadTask.snapshotEvents.listen((TaskSnapshot snapshot) {
+      if (snapshot.totalBytes <= 0) return;
+      final progress = (snapshot.bytesTransferred / snapshot.totalBytes) * 100;
+      if (mounted) {
+        setState(() {
+          _uploadProgress = 'Enviando: ${progress.toStringAsFixed(1)}%';
+        });
+      }
+    }, onError: (_) {
+      // O erro efetivo é propagado pelo await abaixo.
+    });
+
+    await uploadTask;
+  }
+
+  /// Estado durável do upload em `operacoesUpload/upload_<messageId>` —
+  /// permite reconciliar anexo que chegou ao Storage sem a mensagem (órfão).
+  /// Best-effort: as regras novas podem ainda não estar publicadas.
+  Future<void> _registrarEstadoUpload(
+      String messageId, Map<String, dynamic> dados) async {
+    try {
+      await FirebaseFirestore.instance
+          .collection('operacoesUpload')
+          .doc('upload_$messageId')
+          .set(dados, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint('operacoesUpload indisponível (segue o envio): $e');
+    }
+  }
+
   Future<void> _sendMessage(String text) async {
     if ((text.trim().isEmpty && _selectedFile == null) || _isUploading) return;
 
@@ -249,64 +328,66 @@ class _OsChatScreenState extends State<OsChatScreen> {
         _uploadProgress = 'Preparando envio...';
       });
 
+      final firestore = FirebaseFirestore.instance;
+
+      // ID único criado no cliente e usado no doc global, na subcoleção e no
+      // caminho do anexo — repetível e sem órfão de ID.
+      final String messageId = firestore.collection('mensagens').doc().id;
+
+      // Vínculos reais da O.S. (contrato do Prompt 1): clienteUid/clienteId
+      // saem do documento da O.S., nunca de nome/placeholder.
+      String osClienteUid = '';
+      String osClienteId = '';
+      try {
+        final osDoc = await firestore
+            .collection('ordensServico')
+            .doc(widget.osId)
+            .get();
+        final osData = osDoc.data() ?? {};
+        osClienteUid = (osData['clienteUid'] ?? '').toString();
+        osClienteId = (osData['clienteId'] ?? '').toString();
+      } catch (e) {
+        debugPrint('Não foi possível ler vínculos da O.S.: $e');
+      }
+
       String? fileURL;
       String? fileName;
       String? fileType;
       String messageType = 'text';
 
-      // Se tiver arquivo selecionado, faz upload
       if (_selectedFile != null) {
         fileName = _selectedFile!.name;
         fileType = _getFileType(fileName);
         messageType = 'file';
 
-        // Cria referência no Storage
-        final storageRef = FirebaseStorage.instance.ref().child(
-            'clientes/${widget.clienteNome}/fazendas/${widget.nomeFazenda}/${widget.osTitle}/mensagens/$fileName');
+        await _registrarEstadoUpload(messageId, {
+          'clienteUid': _currentUserId,
+          'osId': widget.osId,
+          'messageId': messageId,
+          'arquivo': fileName,
+          'estado': 'enviando',
+          'criadoEm': FieldValue.serverTimestamp(),
+        });
 
-        // Inicia upload com monitoramento de progresso
-        UploadTask uploadTask;
+        final ref = await _uploadAnexo(
+          messageId: messageId,
+          fileName: fileName,
+          osClienteUid: osClienteUid,
+        );
 
-        if (kIsWeb) {
-          // No Flutter Web, usamos bytes em vez de File
-          if (_selectedFile!.bytes == null) {
-            throw Exception("Arquivo sem dados para upload");
-          }
-          uploadTask = storageRef.putData(_selectedFile!.bytes!,
-              SettableMetadata(contentType: 'application/octet-stream'));
-        } else {
-          // Em dispositivos móveis, usamos File
-          if (_selectedFile!.path == null) {
-            throw Exception("Caminho do arquivo não disponível");
-          }
-          final file = File(_selectedFile!.path!);
-          uploadTask = storageRef.putFile(file);
+        if (mounted) {
+          setState(() {
+            _uploadProgress = 'Upload concluído!';
+          });
         }
+        fileURL = await ref.getDownloadURL();
 
-        uploadTask.snapshotEvents.listen((TaskSnapshot snapshot) {
-          final progress =
-              (snapshot.bytesTransferred / snapshot.totalBytes) * 100;
-          if (mounted) {
-            setState(() {
-              _uploadProgress = 'Enviando: ${progress.toStringAsFixed(1)}%';
-            });
-          }
+        await _registrarEstadoUpload(messageId, {
+          'estado': 'arquivo_enviado',
+          'path': ref.fullPath,
         });
-
-        // Aguarda conclusão do upload
-        await uploadTask.whenComplete(() {
-          if (mounted) {
-            setState(() {
-              _uploadProgress = 'Upload concluído!';
-            });
-          }
-        });
-
-        // Obtém URL de download
-        fileURL = await storageRef.getDownloadURL();
       }
 
-      // Dados da mensagem
       final Map<String, dynamic> messageData = {
         "text": text.trim(),
         "senderId": _currentUserId,
@@ -315,45 +396,55 @@ class _OsChatScreenState extends State<OsChatScreen> {
         "type": messageType,
         "timestamp": Timestamp.now(),
         "lida": true, // Mensagens enviadas pelo próprio usuário já são lidas
+        "osId": widget.osId,
+        if (osClienteUid.isNotEmpty) "clienteUid": osClienteUid,
+        if (osClienteId.isNotEmpty) "clienteId": osClienteId,
       };
 
-      // Adiciona dados do arquivo se existir
       if (fileURL != null) {
         messageData["fileURL"] = fileURL;
         messageData["fileName"] = fileName;
         messageData["fileType"] = fileType;
       }
 
-      // 1. Adiciona na coleção principal de mensagens
-      final globalMsgRef =
-          await FirebaseFirestore.instance.collection("mensagens").add({
+      // Doc global + subcoleção da O.S. + metadados da O.S. num ÚNICO batch:
+      // ou grava tudo, ou nada (sem mensagem órfã de um lado só).
+      final batch = firestore.batch();
+
+      batch.set(firestore.collection('mensagens').doc(messageId), {
         ...messageData,
-        "osId": widget.osId,
         "clienteNome": widget.clienteNome,
         "fazendaNome": widget.nomeFazenda,
         "createdAt": FieldValue.serverTimestamp(),
       });
 
-      // 2. Adiciona na subcoleção da OS com referência à mensagem global
-      await FirebaseFirestore.instance
-          .collection("ordensServico")
-          .doc(widget.osId)
-          .collection("mensagens")
-          .add({
-        ...messageData,
-        "globalMsgId": globalMsgRef.id,
-      });
+      batch.set(
+        firestore
+            .collection('ordensServico')
+            .doc(widget.osId)
+            .collection('mensagens')
+            .doc(messageId),
+        {
+          ...messageData,
+          "globalMsgId": messageId,
+        },
+      );
 
-      // 3. Atualiza a OS com a última mensagem
-      await FirebaseFirestore.instance
-          .collection("ordensServico")
-          .doc(widget.osId)
-          .update({
+      batch.update(firestore.collection('ordensServico').doc(widget.osId), {
         "ultimaMensagemTexto": messageType == 'file'
             ? "[Arquivo] ${fileName ?? 'Anexo'}"
             : text.trim(),
         "ultimaMensagemTimestamp": messageData["timestamp"],
       });
+
+      await batch.commit();
+
+      if (_selectedFile != null) {
+        await _registrarEstadoUpload(messageId, {
+          'estado': 'concluido',
+          'concluidoEm': FieldValue.serverTimestamp(),
+        });
+      }
 
       // Limpa inputs
       _textController.clear();

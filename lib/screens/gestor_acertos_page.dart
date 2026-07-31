@@ -4,10 +4,16 @@
 // Calcula em TEMPO REAL a partir de ordensServico.where('gestorId', == gestorId).
 // NÃO cria coleção paralela e NÃO altera o modelo financeiro. Mostra os totais
 // gerais e agrupa por fazenda/proprietário; ao expandir, lista as O.S. do grupo.
-import 'dart:math' as math;
+//
+// Todo dinheiro sai do FinanceiroAppCore (mesma régua de Acordos e Pagamentos
+// e do painel): pago = historicoPagamentos, pendente = valorReceber com piso,
+// vencido = Regra C/parcelas, status = derivarStatusPagamento. Canceladas e
+// filhas de pacote ficam fora da carteira, como no painel.
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:intl/intl.dart';
+
+import '../services/financeiro_app_core.dart';
 
 class GestorAcertosPage extends StatelessWidget {
   final String gestorId;
@@ -24,31 +30,40 @@ class GestorAcertosPage extends StatelessWidget {
   static const Color corPendente = Color(0xFFF44336);
   static const Color corVencido = Color(0xFFC62828);
 
-  static double _toDouble(dynamic value) {
-    if (value == null) return 0.0;
-    if (value is num) return value.toDouble();
-    return double.tryParse(value.toString().replaceAll(',', '.')) ?? 0.0;
-  }
-
   static String _texto(dynamic v) => (v ?? '').toString().trim();
-
-  static DateTime? _parseData(dynamic value) {
-    if (value == null) return null;
-    if (value is Timestamp) return value.toDate();
-    if (value is String && value.length >= 10) {
-      try {
-        final p = value.substring(0, 10).split('-');
-        if (p.length == 3) {
-          return DateTime(int.parse(p[0]), int.parse(p[1]), int.parse(p[2]), 12);
-        }
-      } catch (_) {}
-    }
-    return null;
-  }
 
   @override
   Widget build(BuildContext context) {
     final currency = NumberFormat.currency(locale: 'pt_BR', symbol: 'R\$');
+
+    // Fail-closed: sem gestorId válido não há o que consultar.
+    if (gestorId.trim().isEmpty) {
+      return Scaffold(
+        backgroundColor: const Color(0xFFF5F5F5),
+        appBar: AppBar(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          iconTheme: const IconThemeData(color: agrogeoGreen),
+          title: const Text('Acertos do gestor',
+              style: TextStyle(
+                  color: agrogeoGreen,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 18)),
+          centerTitle: true,
+        ),
+        body: const Center(
+          child: Padding(
+            padding: EdgeInsets.all(24),
+            child: Text(
+              'Não foi possível identificar seu cadastro de gestor.\n'
+              'Saia e entre novamente; se persistir, fale com a AGROGEO.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 15, color: Colors.grey),
+            ),
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       backgroundColor: const Color(0xFFF5F5F5),
@@ -70,11 +85,19 @@ class GestorAcertosPage extends StatelessWidget {
             .snapshots(),
         builder: (context, snapshot) {
           if (snapshot.hasError) {
+            final ehPermissao =
+                snapshot.error.toString().contains('permission-denied');
             return Center(
               child: Padding(
                 padding: const EdgeInsets.all(24),
-                child: Text('Erro ao carregar acertos: ${snapshot.error}',
-                    textAlign: TextAlign.center),
+                child: Text(
+                  ehPermissao
+                      ? 'Seu acesso de gestor não foi autorizado para esta '
+                          'consulta. Saia e entre novamente; se persistir, '
+                          'fale com a AGROGEO.'
+                      : 'Erro ao carregar acertos: ${snapshot.error}',
+                  textAlign: TextAlign.center,
+                ),
               ),
             );
           }
@@ -136,7 +159,6 @@ class GestorAcertosPage extends StatelessWidget {
 
   List<_GrupoAcerto> _agrupar(List<QueryDocumentSnapshot> docs) {
     final Map<String, _GrupoAcerto> mapa = {};
-    final hoje = DateTime.now();
 
     for (final doc in docs) {
       final data = doc.data() as Map<String, dynamic>;
@@ -144,8 +166,18 @@ class GestorAcertosPage extends StatelessWidget {
       final clienteUid = _texto(data['clienteUid']);
       final nomeCliente = _texto(data['nomeCliente']);
 
-      final chaveDono = clienteUid.isNotEmpty ? clienteUid : nomeCliente;
-      final chave = '$chaveDono|$fazenda';
+      // Mesma régua do painel/Acordos: filha de pacote não tem cobrança
+      // própria e cancelada sai da carteira.
+      if (FinanceiroAppCore.isFilhaPacote(data) ||
+          FinanceiroAppCore.isCancelada(data)) {
+        continue;
+      }
+
+      // Chave por clienteUid (nome só para exibição; O.S. legada sem uid vai
+      // para grupo próprio, sem misturar homônimos de donos diferentes).
+      final chave = clienteUid.isNotEmpty
+          ? '$clienteUid|$fazenda'
+          : 'sem-uid|$nomeCliente|$fazenda';
 
       final g = mapa.putIfAbsent(
         chave,
@@ -156,21 +188,13 @@ class GestorAcertosPage extends StatelessWidget {
         ),
       );
 
-      final valorTotal = _toDouble(data['valorTotal']);
-      final valorEntrada = _toDouble(data['valorEntrada']);
-      final valorRecebido = _toDouble(data['valorRecebido']);
-      final pago = valorEntrada + valorRecebido;
-      final pendente = math.max(valorTotal - pago, 0.0);
-
-      // "Vencido" com segurança: só conta quando há saldo e a dataPrevista
-      // já passou. Sem dataPrevista, não presume inadimplência.
-      double vencido = 0;
-      final dataPrevista = _parseData(data['dataPrevista']);
-      if (pendente > 0 && dataPrevista != null) {
-        if (dataPrevista.isBefore(DateTime(hoje.year, hoje.month, hoje.day))) {
-          vencido = pendente;
-        }
-      }
+      // Motor canônico: dinheiro não é mais derivado por fórmula própria.
+      final valorTotal = FinanceiroAppCore.toDouble(data['valorTotal']);
+      final pago = FinanceiroAppCore.calcularReceitaOS(data);
+      final saldo = FinanceiroAppCore.valorReceberGravado(data);
+      final pendente =
+          saldo > FinanceiroAppCore.limiarVencidoMinimo ? saldo : 0.0;
+      final vencido = FinanceiroAppCore.calcularVencido(data);
 
       g.contratado += valorTotal;
       g.pago += pago;
@@ -181,14 +205,13 @@ class GestorAcertosPage extends StatelessWidget {
         proprietario: nomeCliente,
         fazenda: fazenda,
         valorTotal: valorTotal,
-        valorEntrada: valorEntrada,
-        valorRecebido: valorRecebido,
         pago: pago,
         pendente: pendente,
         vencido: vencido,
-        statusPagamento: _texto(data['statusPagamento']),
-        pagoAVista: data['pagoAVista'] == true,
-        historico: (data['historicoPagamentos'] as List<dynamic>?) ?? const [],
+        statusDerivado: FinanceiroAppCore.derivarStatusPagamento(data),
+        historico: (data['historicoPagamentos'] is List)
+            ? List<dynamic>.from(data['historicoPagamentos'] as List)
+            : const [],
       ));
     }
 
@@ -367,13 +390,33 @@ class GestorAcertosPage extends StatelessWidget {
   }
 
   Widget _buildOrdem(_OrdemResumo o, NumberFormat currency) {
-    final bool quitado = o.pendente <= 0.01;
-    final Color cor = quitado
-        ? corPago
-        : (o.vencido > 0 ? corVencido : corPendente);
-    final String statusTxt = quitado
-        ? 'Quitado'
-        : (o.vencido > 0 ? 'Vencido' : 'Em aberto');
+    // Vocabulário do motor canônico: pago | pendente | agendado | parcial |
+    // a_combinar. "Vencido" tem prioridade visual quando calcularVencido > 0.
+    final bool quitado = o.statusDerivado == 'pago';
+    final Color cor;
+    final String statusTxt;
+    if (quitado) {
+      cor = corPago;
+      statusTxt = 'Quitado';
+    } else if (o.vencido > 0) {
+      cor = corVencido;
+      statusTxt = 'Vencido';
+    } else {
+      cor = corPendente;
+      switch (o.statusDerivado) {
+        case 'agendado':
+          statusTxt = 'Agendado';
+          break;
+        case 'parcial':
+          statusTxt = 'Parcial';
+          break;
+        case 'a_combinar':
+          statusTxt = 'A combinar';
+          break;
+        default:
+          statusTxt = 'Em aberto';
+      }
+    }
 
     return Container(
       margin: const EdgeInsets.only(top: 10),
@@ -414,15 +457,11 @@ class GestorAcertosPage extends StatelessWidget {
           ],
           const SizedBox(height: 8),
           _kv('Valor total', currency.format(o.valorTotal)),
-          _kv('Valor entrada', currency.format(o.valorEntrada)),
-          _kv('Valor recebido', currency.format(o.valorRecebido)),
           _kv('Valor pago', currency.format(o.pago)),
           _kv('Valor pendente', currency.format(o.pendente),
               cor: o.pendente > 0 ? corPendente : null),
           if (o.vencido > 0)
             _kv('Valor vencido', currency.format(o.vencido), cor: corVencido),
-          if (o.statusPagamento.isNotEmpty)
-            _kv('Status de pagamento', o.statusPagamento),
           if (o.historico.isNotEmpty) ...[
             const SizedBox(height: 8),
             Text('Histórico de pagamentos',
@@ -432,10 +471,14 @@ class GestorAcertosPage extends StatelessWidget {
                     color: Colors.grey[700])),
             const SizedBox(height: 4),
             ...o.historico.map((item) {
-              final m = (item as Map<String, dynamic>?) ?? {};
-              final valor = _toDouble(m['valor']);
+              final m = item is Map
+                  ? Map<String, dynamic>.from(item)
+                  : <String, dynamic>{};
+              final valor = FinanceiroAppCore.toDouble(m['valor']);
               final tipo = _texto(m['tipo']);
-              final data = _parseData(m['data']) ?? _parseData(m['dataPagamento']);
+              final data = FinanceiroAppCore.criarDataLocal(m['data']) ??
+                  FinanceiroAppCore.criarDataLocal(m['dataPagamento']) ??
+                  FinanceiroAppCore.criarDataLocal(m['dataPrevista']);
               final dataTxt =
                   data != null ? DateFormat('dd/MM/yyyy').format(data) : '';
               return Padding(
@@ -490,13 +533,10 @@ class _OrdemResumo {
   final String proprietario;
   final String fazenda;
   final double valorTotal;
-  final double valorEntrada;
-  final double valorRecebido;
   final double pago;
   final double pendente;
   final double vencido;
-  final String statusPagamento;
-  final bool pagoAVista;
+  final String statusDerivado;
   final List<dynamic> historico;
 
   _OrdemResumo({
@@ -504,13 +544,10 @@ class _OrdemResumo {
     required this.proprietario,
     required this.fazenda,
     required this.valorTotal,
-    required this.valorEntrada,
-    required this.valorRecebido,
     required this.pago,
     required this.pendente,
     required this.vencido,
-    required this.statusPagamento,
-    required this.pagoAVista,
+    required this.statusDerivado,
     required this.historico,
   });
 }

@@ -29,7 +29,6 @@ dependencies:
   path_provider: ^2.1.5
   dio: ^5.9.0
   open_filex: ^4.7.0
-  permission_handler: ^12.0.1
   file_picker: ^10.3.7
   image_picker: ^1.2.1
 
@@ -43,9 +42,15 @@ dependencies:
   flutter_pdfview: ^1.4.3
   syncfusion_flutter_pdf: ^28.2.12
   syncfusion_flutter_pdfviewer: ^28.2.12
+  # Importado direto pelo main.dart (registro de licença) — declarado.
+  syncfusion_flutter_core: ^28.2.12
 
   # Sistema de arquivos
   path: ^1.9.0
+
+  # Hash de conteúdo (dedup de importação do GeoPDF). Já era dependência
+  # transitiva; declarada direta porque o código a importa.
+  crypto: ^3.0.6
 
   # Módulo GeoPDF — conversão de coordenadas (afim + UTM SIRGAS 2000)
   proj4dart: ^2.1.0
@@ -63,6 +68,9 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
+  # Usados pelos testes para mockar path_provider (GeoPDF em VM).
+  path_provider_platform_interface: ^2.1.2
+  plugin_platform_interface: ^2.1.8
 
 flutter:
   uses-material-design: true

@@ -20,8 +20,10 @@ import 'package:path/path.dart' as p;
 import '../models/geopdf_map.dart';
 import '../screens/geopdf_map_page.dart';
 import 'geopdf_importer.dart';
+import 'geopdf_session.dart';
 import 'geopdf_store.dart';
 import 'measurement_importer.dart';
+import 'pending_import_store.dart';
 
 enum IncomingFileKind { pdf, kml, unknown }
 
@@ -70,30 +72,54 @@ class IncomingFileRouter {
     required this.messengerKey,
   });
 
-  Future<void> handle(String path) async {
-    if (_busy) return; // evita reentrância (cold + warm quase simultâneos)
+  /// Trata o arquivo e devolve o DESFECHO: `true` quando foi resolvido de
+  /// forma definitiva (importado, duplicado, pendência registrada, tipo não
+  /// suportado ou cancelado pelo usuário) e `false` em falha recuperável
+  /// (erro de importação/leitura, nenhum mapa para receber o KML, exceção).
+  /// A retomada de pendência (main.dart) usa isso para decidir entre APAGAR
+  /// o arquivo preservado e DEVOLVER a pendência para nova tentativa.
+  Future<bool> handle(String path, {String? originalName}) async {
+    if (_busy) {
+      // Reentrância (cold + warm quase simultâneos): não tratou este arquivo.
+      return false;
+    }
     _busy = true;
     try {
       // 1ª tentativa: pela extensão. 2ª: sniffing de conteúdo (robusto a
       // content:// opaco sem extensão — WhatsApp, e-mail, Drive...).
-      var kind = incomingFileKind(path);
+      var kind = incomingFileKind(originalName ?? path);
       if (kind == IncomingFileKind.unknown) {
         kind = await _sniffKind(path);
       }
+
+      if (kind == IncomingFileKind.unknown) {
+        _snack('Tipo não suportado (arquivo: ${p.basename(path)}). '
+            'Abra um .pdf ou .kml.');
+        return true; // definitivo: repetir não muda o desfecho
+      }
+
+      // Deslogado: preserva o arquivo em área persistente e registra a
+      // pendência — o main.dart retoma UMA vez depois do login. O cache de
+      // onde o arquivo veio é volátil, por isso a cópia é imediata.
+      if (!GeoPdfSession.isLoggedIn) {
+        await PendingImportStore.stash(File(path),
+            originalName: originalName ?? p.basename(path));
+        _snack('Arquivo guardado. Entre na sua conta para importá-lo — '
+            'a importação continua sozinha depois do login.');
+        return true;
+      }
+
       switch (kind) {
         case IncomingFileKind.pdf:
-          await _handlePdf(path);
-          break;
+          return await _handlePdf(path, originalName: originalName);
         case IncomingFileKind.kml:
-          await _handleKml(path);
-          break;
+          return await _handleKml(path);
         case IncomingFileKind.unknown:
-          _snack('Tipo não suportado (arquivo: ${p.basename(path)}). '
-              'Abra um .pdf ou .kml.');
-          break;
+          return true; // inalcançável (tratado acima)
       }
     } catch (_) {
       _snack('Não foi possível abrir o arquivo.');
+      return false;
     } finally {
       _busy = false;
     }
@@ -117,53 +143,63 @@ class IncomingFileRouter {
     }
   }
 
-  Future<void> _handlePdf(String path) async {
+  Future<bool> _handlePdf(String path, {String? originalName}) async {
     final result = await GeoPdfImporter.importFromFile(
       File(path),
-      originalName: p.basename(path),
+      originalName: originalName ?? p.basename(path),
     );
     if (result.isSuccess) {
       final map = result.map!;
       _openMap(map);
-      _snack(map.isGeoreferenced
-          ? 'Mapa importado: ${map.title}'
-          : 'Importado sem georreferenciamento — '
-              '${map.georefError ?? 'ISO32000 ausente'}');
-    } else if (!result.cancelled) {
-      _snack('Erro ao importar o PDF: ${result.error}');
+      if (result.alreadyExisted) {
+        _snack('Este mapa já estava importado: ${map.title}');
+      } else {
+        _snack(map.isGeoreferenced
+            ? 'Mapa importado: ${map.title}'
+            : 'Importado sem georreferenciamento — '
+                '${map.georefError ?? 'ISO32000 ausente'}');
+      }
+      return true;
     }
+    if (result.cancelled) return true; // decisão do usuário
+    _snack('Erro ao importar o PDF: ${result.error}');
+    return false; // falha recuperável: preservar pendência
   }
 
-  Future<void> _handleKml(String path) async {
+  Future<bool> _handleKml(String path) async {
     final String content;
     try {
       content = await File(path).readAsString();
     } catch (e) {
       _snack('Não foi possível ler o arquivo KML.');
-      return;
+      return false;
     }
 
     final maps = await GeoPdfStore.loadAll();
     if (maps.isEmpty) {
+      // Recuperável: quando o usuário importar um GeoPDF, a pendência
+      // preservada entrega as medições na próxima abertura.
       _snack('Importe um GeoPDF primeiro para guardar as medições do KML.');
-      return;
+      return false;
     }
 
     final GeoPdfMap? target =
         maps.length == 1 ? maps.first : await _chooseMap(maps);
-    if (target == null) return; // cancelado ou sem contexto
+    if (target == null) return true; // cancelado pelo usuário — definitivo
 
     try {
       final outcome =
           await MeasurementImporter.importKmlString(target, content);
       if (outcome.imported == 0) {
         _snack('Nenhum polígono encontrado neste KML.');
-        return;
+        return true; // definitivo: o arquivo não tem polígonos
       }
       _openMap(target);
       _snack(MeasurementImporter.summaryMessage(outcome));
+      return true;
     } on FormatException catch (e) {
       _snack(e.message);
+      return true; // definitivo: KML corrompido não melhora repetindo
     }
   }
 

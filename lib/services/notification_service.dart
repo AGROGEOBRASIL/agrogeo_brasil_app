@@ -262,14 +262,14 @@ class NotificationService {
         return;
       }
 
-      // Verificar timestamp
-      final timestamp = messageData['timestamp'] as Timestamp?;
-      if (timestamp == null) {
-        debugPrint('NotificationService: Mensagem sem timestamp');
+      // Verificar timestamp (cast seguro: docs legados podem ter outro tipo)
+      final rawTimestamp = messageData['timestamp'];
+      if (rawTimestamp is! Timestamp) {
+        debugPrint('NotificationService: Mensagem sem timestamp válido');
         return;
       }
 
-      final messageTime = timestamp.toDate();
+      final messageTime = rawTimestamp.toDate();
 
       // Só processar mensagens criadas após o início do serviço
       if (_serviceStartTime != null &&
@@ -320,10 +320,14 @@ class NotificationService {
       debugPrint(
           'NotificationService: Criando notificação - De: $senderName, Texto: $notificationText');
 
-      // Criar registro no Firestore
+      // Criar registro no Firestore (contrato app_v1 do Prompt 1: userId,
+      // read+lida, createdAt, title, body, osId, clienteId quando existir).
+      final clienteId = (osData['clienteId'] ?? '').toString();
       final notificationDoc = await _firestore.collection('notificacoes').add({
+        'contrato': 'app_v1',
         'userId': _currentUser!.uid,
         'osId': osId,
+        if (clienteId.isNotEmpty) 'clienteId': clienteId,
         'type': 'new_message',
         'title': 'Nova mensagem de $senderName',
         'body': notificationText,
@@ -334,6 +338,7 @@ class NotificationService {
         },
         'createdAt': FieldValue.serverTimestamp(),
         'read': false,
+        'lida': false,
       });
 
       debugPrint(
@@ -360,10 +365,11 @@ class NotificationService {
     if (!_processedMessages.contains(key)) {
       _processedMessages.add(key);
 
-      // Verificar se a OS foi finalizada recentemente (últimas 24h)
+      // Verificar se a OS foi finalizada recentemente (últimas 24h).
+      // Cast seguro: docs legados guardam esse campo em formatos variados.
       final dataFinalizado = osData['dataFinalizado'];
-      if (dataFinalizado != null) {
-        final finalizadoTime = (dataFinalizado as Timestamp).toDate();
+      if (dataFinalizado is Timestamp) {
+        final finalizadoTime = dataFinalizado.toDate();
         final horasDesdeFinalizacao =
             DateTime.now().difference(finalizadoTime).inHours;
 
@@ -381,9 +387,12 @@ class NotificationService {
       final tipoServico = osData['tipoServico'] ?? 'Ordem de Serviço';
       final fazenda = osData['fazenda'] ?? '';
 
+      final clienteId = (osData['clienteId'] ?? '').toString();
       await _firestore.collection('notificacoes').add({
+        'contrato': 'app_v1',
         'userId': _currentUser!.uid,
         'osId': osId,
+        if (clienteId.isNotEmpty) 'clienteId': clienteId,
         'type': 'os_completed',
         'title': 'Ordem de Serviço Finalizada! 🎉',
         'body': 'Sua OS "$tipoServico" foi concluída com sucesso.',
@@ -394,6 +403,7 @@ class NotificationService {
         },
         'createdAt': FieldValue.serverTimestamp(),
         'read': false,
+        'lida': false,
       });
 
       // Notificação local

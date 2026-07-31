@@ -77,8 +77,13 @@ class AcessoUsuarioService {
         motivo = 'nenhum cadastro em clientes com authUid==uid';
       }
     } catch (e) {
-      motivo = 'erro lendo clientes: $e';
-      _log('RESOLVE_ACESSO erro ao ler clientes: $e');
+      // Sem uma leitura BEM-SUCEDIDA de `clientes` é impossível afirmar que o
+      // usuário é visitante — engolir o erro aqui rebaixava cliente/gestor
+      // para visitante ao reabrir offline (e o chamador ainda persistia
+      // isso por cima do perfil salvo). Propaga: quem chama (painel_page)
+      // cai no perfil já guardado em SharedPreferences.
+      _log('RESOLVE_ACESSO erro ao ler clientes (propagando): $e');
+      rethrow;
     }
 
     _log('clienteDocId=$clienteDocId');

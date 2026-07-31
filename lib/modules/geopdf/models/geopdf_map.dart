@@ -40,6 +40,10 @@ class GeoPdfMap {
   final double? minLon;
   final double? maxLon;
 
+  /// SHA-256 do conteúdo do PDF — deduplica importações do mesmo arquivo
+  /// (ex.: retomada pós-login, "Abrir com" repetido). Null em mapas antigos.
+  final String? fileHash;
+
   const GeoPdfMap({
     required this.id,
     required this.title,
@@ -53,6 +57,7 @@ class GeoPdfMap {
     this.maxLat,
     this.minLon,
     this.maxLon,
+    this.fileHash,
   });
 
   DateTime get importedAt =>
@@ -74,6 +79,7 @@ class GeoPdfMap {
         maxLat: maxLat,
         minLon: minLon,
         maxLon: maxLon,
+        fileHash: fileHash,
       );
 
   Map<String, dynamic> toJson() => {
@@ -89,6 +95,7 @@ class GeoPdfMap {
         'maxLat': maxLat,
         'minLon': minLon,
         'maxLon': maxLon,
+        'fileHash': fileHash,
       };
 
   factory GeoPdfMap.fromJson(Map<String, dynamic> json) => GeoPdfMap(
@@ -104,5 +111,6 @@ class GeoPdfMap {
         maxLat: (json['maxLat'] as num?)?.toDouble(),
         minLon: (json['minLon'] as num?)?.toDouble(),
         maxLon: (json['maxLon'] as num?)?.toDouble(),
+        fileHash: json['fileHash'] as String?,
       );
 }

@@ -354,9 +354,11 @@ class _PDFViewerScreenState extends State<PDFViewerScreen> {
           ),
           TextButton(
             onPressed: () async {
+              // Captura antes do gap assíncrono (contexto pode morrer no pop).
+              final messenger = ScaffoldMessenger.of(context);
               Navigator.pop(context);
               await Clipboard.setData(ClipboardData(text: filePath));
-              ScaffoldMessenger.of(context).showSnackBar(
+              messenger.showSnackBar(
                 const SnackBar(
                   content: Text('Caminho copiado!'),
                   backgroundColor: Colors.green,
@@ -367,19 +369,20 @@ class _PDFViewerScreenState extends State<PDFViewerScreen> {
           ),
           ElevatedButton(
             onPressed: () async {
+              final messenger = ScaffoldMessenger.of(context);
               Navigator.pop(context);
               try {
                 final result = await OpenFilex.open(filePath);
                 if (result.type != ResultType.done) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
+                  messenger.showSnackBar(
+                    const SnackBar(
                       content: Text('Arquivo salvo, mas não pode ser aberto automaticamente'),
                       backgroundColor: Colors.orange,
                     ),
                   );
                 }
               } catch (e) {
-                ScaffoldMessenger.of(context).showSnackBar(
+                messenger.showSnackBar(
                   SnackBar(
                     content: Text('Arquivo salvo em: ${filePath.split('/').last}'),
                     backgroundColor: Colors.blue,
@@ -430,8 +433,9 @@ class _PDFViewerScreenState extends State<PDFViewerScreen> {
               onPressed: () async {
                 final pageNumber = int.tryParse(controller.text);
                 if (pageNumber != null && pageNumber >= 1 && pageNumber <= totalPages) {
+                  final navigator = Navigator.of(context);
                   await pdfController?.setPage(pageNumber - 1);
-                  Navigator.pop(context);
+                  navigator.pop();
                 } else {
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(
@@ -525,11 +529,12 @@ class _PDFViewerScreenState extends State<PDFViewerScreen> {
                   }
                   break;
                 case 'test_permissions':
+                  final messenger = ScaffoldMessenger.of(context);
                   bool hasPermission = await _checkAndRequestPermissions();
-                  ScaffoldMessenger.of(context).showSnackBar(
+                  messenger.showSnackBar(
                     SnackBar(
-                      content: Text(hasPermission ? 
-                        'Permissões OK ✅' : 
+                      content: Text(hasPermission ?
+                        'Permissões OK ✅' :
                         'Permissões negadas ❌'),
                       backgroundColor: hasPermission ? Colors.green : Colors.red,
                     ),

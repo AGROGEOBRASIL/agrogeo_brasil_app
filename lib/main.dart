@@ -1,6 +1,7 @@
 // lib/main.dart
 
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -9,8 +10,10 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:syncfusion_flutter_core/core.dart';
 
 import 'firebase_options.dart'; // Gerado pelo FlutterFire CLI
+import 'modules/geopdf/services/geopdf_session.dart';
 import 'modules/geopdf/services/incoming_file_router.dart';
 import 'modules/geopdf/services/incoming_file_service.dart';
+import 'modules/geopdf/services/pending_import_store.dart';
 import 'screens/login_page.dart'; // Verifique se o caminho está correto
 import 'screens/painel_page.dart'; // Verifique se o caminho está correto
 import 'screens/os_chat.dart'; // Verifique se o caminho está correto
@@ -62,6 +65,10 @@ void main() async {
   // Registra o handler para mensagens FCM em background.
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
 
+  // Escopo de usuário do módulo GeoPDF (separação de mapas por uid). O uid do
+  // FirebaseAuth persiste localmente — funciona offline após 1º login.
+  GeoPdfSession.uidResolver = () => FirebaseAuth.instance.currentUser?.uid;
+
   runApp(const AgroGeoApp());
 }
 
@@ -76,6 +83,9 @@ class _AgroGeoAppState extends State<AgroGeoApp> {
   final NotificationService _notificationService = NotificationService();
   final FCMService _fcmService = FCMService();
   StreamSubscription<User?>? _authSubscription;
+  StreamSubscription<User?>? _pendingImportSubscription;
+  IncomingFileRouter? _incomingRouter;
+  bool _retomadaEmAndamento = false;
 
   @override
   void initState() {
@@ -117,6 +127,7 @@ class _AgroGeoAppState extends State<AgroGeoApp> {
       navigatorKey: navigatorKey,
       messengerKey: scaffoldMessengerKey,
     );
+    _incomingRouter = router;
     // Warm start: app já aberto recebe um novo arquivo.
     IncomingFileService.init(router.handle);
     // Cold start: arquivo que abriu o app. Espera o primeiro frame + um curto
@@ -128,6 +139,56 @@ class _AgroGeoAppState extends State<AgroGeoApp> {
         router.handle(path);
       }
     });
+
+    // Retomada de importação pendente (arquivo recebido com o app deslogado):
+    // dispara quando há usuário logado — inclusive no cold start já logado.
+    _pendingImportSubscription =
+        FirebaseAuth.instance.authStateChanges().listen((user) {
+      if (user != null) {
+        _retomarImportacaoPendente();
+      }
+    });
+  }
+
+  /// Consome a pendência UMA única vez e roteia o arquivo preservado. Se a
+  /// importação falhar, devolve a pendência para tentar na próxima abertura.
+  Future<void> _retomarImportacaoPendente() async {
+    if (_retomadaEmAndamento) return;
+    _retomadaEmAndamento = true;
+    try {
+      final pendencia = await PendingImportStore.consume();
+      if (pendencia == null) return;
+
+      // Espera o Navigator/Scaffold globais ficarem prontos.
+      await Future.delayed(const Duration(milliseconds: 900));
+
+      // O router devolve o DESFECHO (ele mostra o erro em snackbar, mas não
+      // lança): true = definitivo (pode apagar); false = falha recuperável.
+      bool resolvido = false;
+      try {
+        resolvido = await _incomingRouter?.handle(
+              pendencia.storedPath,
+              originalName: pendencia.originalName,
+            ) ??
+            false;
+      } catch (e) {
+        debugPrint('Retomada de importação falhou: $e');
+      }
+
+      if (resolvido) {
+        await PendingImportStore.cleanupFile(pendencia);
+      } else {
+        debugPrint('Retomada não concluída — devolvendo pendência.');
+        await PendingImportStore.stash(
+          File(pendencia.storedPath),
+          originalName: pendencia.originalName,
+        );
+        // O stash copia o arquivo; remove a cópia antiga para não acumular.
+        await PendingImportStore.cleanupFile(pendencia);
+      }
+    } finally {
+      _retomadaEmAndamento = false;
+    }
   }
 
   Future<void> _initializeServices() async {
@@ -150,6 +211,9 @@ class _AgroGeoAppState extends State<AgroGeoApp> {
         _authSubscription = FirebaseAuth.instance.idTokenChanges().listen((user) async {
           if (user != null && mounted) {
             await user.getIdToken(true);
+            // O app iniciou DESLOGADO: o salvarToken da inicialização foi
+            // no-op. Grava o token FCM agora que há uid.
+            await _fcmService.salvarToken();
             await _notificationService.initialize();
             debugPrint('Serviços de notificação inicializados após login');
           }
@@ -212,6 +276,7 @@ class _AgroGeoAppState extends State<AgroGeoApp> {
   @override
   void dispose() {
     _authSubscription?.cancel();
+    _pendingImportSubscription?.cancel();
     _notificationService.dispose();
     super.dispose();
   }
@@ -308,11 +373,29 @@ class _AuthWrapperState extends State<AuthWrapper> {
       // Força atualização do token logo após o login.
       // Isso evita abrir o Painel antes das permissões/claims estarem disponíveis
       // para Firestore, Storage e serviços que dependem do usuário autenticado.
-      await user.reload();
-      final usuarioAtual = FirebaseAuth.instance.currentUser;
-      if (usuarioAtual == null) return;
-      await usuarioAtual.getIdToken(true);
-      await usuarioAtual.getIdTokenResult(true);
+      //
+      // OFFLINE: reload/getIdToken exigem rede. Usuário que JÁ autenticou e
+      // reabre o app sem internet NÃO pode ficar preso na tela de erro — a
+      // sessão local persistida vale (GeoPDF é offline; Firestore usa cache;
+      // as regras continuam valendo no servidor quando a rede voltar).
+      try {
+        await user.reload();
+        final usuarioAtual = FirebaseAuth.instance.currentUser;
+        if (usuarioAtual == null) return;
+        await usuarioAtual.getIdToken(true);
+        await usuarioAtual.getIdTokenResult(true);
+      } on FirebaseAuthException catch (e) {
+        if (e.code == 'network-request-failed' || e.code == 'unknown') {
+          debugPrint('Sessão: sem rede para renovar token — seguindo offline.');
+          return;
+        }
+        rethrow;
+      } catch (e) {
+        // Falha de plataforma/rede (ex.: PlatformException de conectividade):
+        // segue com a sessão local em vez de bloquear a reabertura.
+        debugPrint('Sessão: falha não-fatal ao renovar token ($e) — seguindo.');
+        return;
+      }
     }();
 
     return _prepararSessaoFuture!;

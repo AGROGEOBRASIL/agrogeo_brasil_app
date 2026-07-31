@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Pasta de downloads externa -->
+    <external-path name="external_downloads" path="Download/" />
+    <!-- Pasta Documents externa -->
+    <external-path name="external_documents" path="Documents/" />
+    <!-- Pasta raiz do armazenamento externo -->
+    <external-path name="external_storage" path="." />
+    <!-- Pasta de arquivos do app -->
+    <external-files-path name="external_files" path="." />
+    <!-- Pasta de cache do app -->
+    <external-cache-path name="external_cache" path="." />
+    <!-- Pasta internal files -->
+    <files-path name="internal_files" path="." />
+    <!-- Pasta de cache internal -->
+    <cache-path name="internal_cache" path="." />
+</paths>

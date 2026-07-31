@@ -7,6 +7,7 @@
 
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 
@@ -21,10 +22,17 @@ class GeoPdfImportResult {
   final bool cancelled;
   final String? error;
 
-  const GeoPdfImportResult._({this.map, this.cancelled = false, this.error});
+  /// true quando o arquivo já estava importado (dedup por hash): [map] é o
+  /// mapa EXISTENTE e nenhuma cópia nova foi criada.
+  final bool alreadyExisted;
+
+  const GeoPdfImportResult._(
+      {this.map, this.cancelled = false, this.error, this.alreadyExisted = false});
 
   factory GeoPdfImportResult.success(GeoPdfMap map) =>
       GeoPdfImportResult._(map: map);
+  factory GeoPdfImportResult.duplicate(GeoPdfMap map) =>
+      GeoPdfImportResult._(map: map, alreadyExisted: true);
   factory GeoPdfImportResult.cancelled() =>
       const GeoPdfImportResult._(cancelled: true);
   factory GeoPdfImportResult.failure(String error) =>
@@ -76,6 +84,16 @@ class GeoPdfImporter {
       return GeoPdfImportResult.failure('Arquivo não encontrado.');
     }
 
+    // Dedup por conteúdo: o MESMO arquivo importado de novo (retomada
+    // pós-login, "Abrir com" repetido) devolve o mapa existente em vez de
+    // criar cópia.
+    final srcBytes = await src.readAsBytes();
+    final fileHash = sha256.convert(srcBytes).toString();
+    final existente = await GeoPdfStore.findByHash(fileHash);
+    if (existente != null) {
+      return GeoPdfImportResult.duplicate(existente);
+    }
+
     final id = DateTime.now().millisecondsSinceEpoch.toString();
     final baseName = originalName ?? p.basename(src.path);
     final title = _titleFromName(baseName);
@@ -84,7 +102,7 @@ class GeoPdfImporter {
     // Copia para o diretório do app.
     final dir = await GeoPdfStore.mapsDir();
     final dest = File(p.join(dir.path, storedName));
-    await src.copy(dest.path);
+    await dest.writeAsBytes(srcBytes, flush: true);
 
     final sizeBytes = await dest.length();
 
@@ -95,7 +113,7 @@ class GeoPdfImporter {
     String? georefError;
     double? minLat, maxLat, minLon, maxLon;
     try {
-      final bytes = await dest.readAsBytes();
+      final bytes = srcBytes;
       final GeoRegistration reg = GeoPdfGeoParser.parseBytes(bytes);
       epsg = reg.epsg;
       if (reg.gpts.isNotEmpty) {
@@ -136,6 +154,7 @@ class GeoPdfImporter {
       maxLat: maxLat,
       minLon: minLon,
       maxLon: maxLon,
+      fileHash: fileHash,
     );
 
     await GeoPdfStore.add(map);
